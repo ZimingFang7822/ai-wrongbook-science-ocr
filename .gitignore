@@ -22,6 +22,9 @@ data/demo/exports/*
 data/demo/scans/*
 data/models/ocr/paddle/*
 data/models/ocr/formula/*
+data/models/layout/*
+Ultralytics/
+DocLayout-YOLO-main/
 !data/demo/generated/.gitkeep
 !data/demo/exports/.gitkeep
 !data/demo/scans/.gitkeep

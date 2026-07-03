@@ -98,9 +98,15 @@ def test_auto_partition_endpoint_can_save_template(tmp_path: Path, monkeypatch):
         def __init__(self, cache_dir=None) -> None:
             self.cache_dir = cache_dir
 
+    class FakeLayoutSource:
+        def __init__(self, cache_dir=None, repo_dir=None) -> None:
+            self.cache_dir = cache_dir
+            self.repo_dir = repo_dir
+
     class FakeDetector:
-        def __init__(self, ocr_source=None) -> None:
+        def __init__(self, ocr_source=None, layout_source=None) -> None:
             self.ocr_source = ocr_source
+            self.layout_source = layout_source
 
         def partition(self, image_path, expected_question_nos=None):
             return PartitionResult(
@@ -131,6 +137,7 @@ def test_auto_partition_endpoint_can_save_template(tmp_path: Path, monkeypatch):
             pass
 
     monkeypatch.setattr(assignments_router, "PaddleOCRLineSource", FakeLineSource)
+    monkeypatch.setattr(assignments_router, "DocLayoutYoloBlockSource", FakeLayoutSource)
     monkeypatch.setattr(assignments_router, "HybridPartitionDetector", FakeDetector)
     app.dependency_overrides[get_db] = override_get_db
     client = TestClient(app)

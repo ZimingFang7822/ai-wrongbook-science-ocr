@@ -9,6 +9,7 @@ from src.db import models
 from src.db.session import get_db
 from src.schemas import AssignmentCreate, AutoPartitionRequest, QuestionCreate, TemplateCreate
 from src.services.document_processing.auto_partition import HybridPartitionDetector, PaddleOCRLineSource
+from src.services.document_processing.doclayout import DocLayoutYoloBlockSource
 from src.services.document_processing.template_mapper import TemplateMapper, TemplateValidationError
 
 router = APIRouter(prefix="/assignments", tags=["assignments"])
@@ -126,7 +127,12 @@ def auto_partition_template(assignment_id: int, payload: AutoPartitionRequest, d
     scan_path = _resolve_scan_path(payload.scan_path)
     settings = get_settings()
     cache_dir = settings.ocr_model_root or settings.project_root / "data" / "models" / "ocr" / "paddle"
-    detector = HybridPartitionDetector(ocr_source=PaddleOCRLineSource(cache_dir=cache_dir))
+    layout_cache_dir = settings.layout_model_root or settings.project_root / "data" / "models" / "layout" / "doclayout_yolo"
+    layout_repo_dir = settings.layout_repo_root or settings.project_root / "DocLayout-YOLO-main"
+    detector = HybridPartitionDetector(
+        ocr_source=PaddleOCRLineSource(cache_dir=cache_dir),
+        layout_source=DocLayoutYoloBlockSource(cache_dir=layout_cache_dir, repo_dir=layout_repo_dir),
+    )
     try:
         result = detector.partition(scan_path, expected_question_nos=question_numbers)
     except FileNotFoundError as exc:

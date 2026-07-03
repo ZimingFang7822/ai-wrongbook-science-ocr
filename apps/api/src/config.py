@@ -11,6 +11,8 @@ class Settings(BaseSettings):
     ocr_preprocess_mode: str = "auto"
     ocr_model_root: Path | None = None
     formula_model_root: Path | None = None
+    layout_model_root: Path | None = None
+    layout_repo_root: Path | None = None
     ocr_review_confidence: float = 0.75
     grading_mode: str = "mock"
     project_root: Path = Path(__file__).resolve().parents[3]

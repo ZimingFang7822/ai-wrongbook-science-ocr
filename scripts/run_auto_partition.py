@@ -9,6 +9,7 @@ if str(API_ROOT) not in sys.path:
     sys.path.insert(0, str(API_ROOT))
 
 from src.services.document_processing.auto_partition import HybridPartitionDetector, PaddleOCRLineSource  # noqa: E402
+from src.services.document_processing.doclayout import DocLayoutYoloBlockSource  # noqa: E402
 
 
 def main() -> None:
@@ -25,13 +26,29 @@ def main() -> None:
         default=str(ROOT / "data" / "models" / "ocr" / "paddle"),
         help="Local Paddle cache root.",
     )
+    parser.add_argument(
+        "--layout-cache-dir",
+        default=str(ROOT / "data" / "models" / "layout" / "doclayout_yolo"),
+        help="Local DocLayout-YOLO cache root.",
+    )
+    parser.add_argument(
+        "--layout-repo-dir",
+        default=str(ROOT / "DocLayout-YOLO-main"),
+        help="Local DocLayout-YOLO repository root.",
+    )
     args = parser.parse_args()
 
     question_numbers = []
     if args.questions:
         question_numbers = [int(item.strip()) for item in args.questions.split(",") if item.strip()]
 
-    detector = HybridPartitionDetector(ocr_source=PaddleOCRLineSource(cache_dir=args.cache_dir))
+    detector = HybridPartitionDetector(
+        ocr_source=PaddleOCRLineSource(cache_dir=args.cache_dir),
+        layout_source=DocLayoutYoloBlockSource(
+            cache_dir=args.layout_cache_dir,
+            repo_dir=args.layout_repo_dir,
+        ),
+    )
     result = detector.partition(args.scan_path, expected_question_nos=question_numbers or None)
     artifacts = detector.save_debug_artifacts(args.scan_path, result, args.output_dir)
 
