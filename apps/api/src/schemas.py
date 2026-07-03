@@ -36,6 +36,11 @@ class TemplateCreate(BaseModel):
     question_regions: list[QuestionRegion] = Field(default_factory=list)
 
 
+class AutoPartitionRequest(BaseModel):
+    scan_path: str
+    save: bool = False
+
+
 class TeacherOverride(BaseModel):
     is_correct: bool
     score: float

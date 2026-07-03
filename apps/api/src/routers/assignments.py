@@ -1,10 +1,14 @@
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from src.config import get_settings
 from src.db import models
 from src.db.session import get_db
-from src.schemas import AssignmentCreate, QuestionCreate, TemplateCreate
+from src.schemas import AssignmentCreate, AutoPartitionRequest, QuestionCreate, TemplateCreate
+from src.services.document_processing.auto_partition import HybridPartitionDetector, PaddleOCRLineSource
 from src.services.document_processing.template_mapper import TemplateMapper, TemplateValidationError
 
 router = APIRouter(prefix="/assignments", tags=["assignments"])
@@ -108,3 +112,60 @@ def save_template(assignment_id: int, payload: TemplateCreate, db: Session = Dep
     db.add(template)
     db.commit()
     return {"status": "saved", "question_region_count": len(question_regions)}
+
+
+@router.post("/{assignment_id}/template/auto-partition")
+def auto_partition_template(assignment_id: int, payload: AutoPartitionRequest, db: Session = Depends(get_db)):
+    assignment = db.get(models.Assignment, assignment_id)
+    if assignment is None:
+        raise HTTPException(status_code=404, detail="assignment not found")
+    question_numbers = [question.question_no for question in sorted(assignment.questions, key=lambda item: item.question_no)]
+    if not question_numbers:
+        raise HTTPException(status_code=400, detail="assignment has no questions")
+
+    scan_path = _resolve_scan_path(payload.scan_path)
+    settings = get_settings()
+    cache_dir = settings.ocr_model_root or settings.project_root / "data" / "models" / "ocr" / "paddle"
+    detector = HybridPartitionDetector(ocr_source=PaddleOCRLineSource(cache_dir=cache_dir))
+    try:
+        result = detector.partition(scan_path, expected_question_nos=question_numbers)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"scan file not found: {exc}") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    mapper = TemplateMapper(
+        page_width=result.page_width,
+        page_height=result.page_height,
+        student_id_region=result.student_id_region,
+        question_regions=result.question_regions,
+    )
+    try:
+        mapper.validate()
+    except TemplateValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    debug_dir = settings.project_root / "data" / "demo" / "generated" / "partitions" / f"assignment_{assignment_id}"
+    artifacts = detector.save_debug_artifacts(scan_path, result, debug_dir)
+
+    if payload.save:
+        template = assignment.template or models.PageTemplate(assignment_id=assignment_id)
+        template.page_width = result.page_width
+        template.page_height = result.page_height
+        template.student_id_region = result.student_id_region
+        template.question_regions = result.question_regions
+        db.add(template)
+        db.commit()
+
+    response = result.to_dict()
+    response["status"] = "saved" if payload.save else "preview"
+    response["scan_path"] = str(scan_path)
+    response["artifacts"] = artifacts
+    return response
+
+
+def _resolve_scan_path(raw_path: str) -> Path:
+    path = Path(raw_path)
+    if path.is_absolute():
+        return path
+    return get_settings().project_root / path
