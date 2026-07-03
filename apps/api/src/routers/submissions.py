@@ -1,0 +1,204 @@
+import json
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from sqlalchemy.orm import Session
+
+from src.config import get_settings
+from src.db import models
+from src.db.session import get_db
+from src.schemas import TeacherOverrideRequest
+from src.services.document_processing.image_preprocessor import preprocess_image
+from src.services.document_processing.region_cropper import save_crop
+from src.services.grading.rules import grade_answer
+from src.services.ocr.factory import FORMULA_QUESTION_TYPES, build_ocr_adapter
+
+router = APIRouter(tags=["submissions"])
+
+
+def _data_root() -> Path:
+    return get_settings().project_root / "data" / "demo"
+
+
+def _result_payload(result: models.GradingResult) -> dict:
+    return {
+        "id": result.id,
+        "submission_id": result.submission_id,
+        "question_id": result.question_id,
+        "question_no": result.question.question_no,
+        "recognized_answer": result.recognized_answer,
+        "is_correct": result.is_correct,
+        "score": result.score,
+        "confidence": result.confidence,
+        "grading_reason": result.grading_reason,
+        "needs_review": result.needs_review,
+        "teacher_override": result.teacher_override,
+    }
+
+
+@router.get("/assignments/{assignment_id}/submissions")
+def list_submissions(assignment_id: int, db: Session = Depends(get_db)):
+    submissions = db.query(models.Submission).filter_by(assignment_id=assignment_id).all()
+    return [
+        {
+            "id": item.id,
+            "student_id": item.student_id,
+            "student_code": item.student.student_code,
+            "student_name": item.student.display_name,
+            "status": item.status,
+            "scan_file_path": item.scan_file_path,
+            "review_needed": any(result.needs_review for result in item.grading_results),
+        }
+        for item in submissions
+    ]
+
+
+@router.post("/assignments/{assignment_id}/submissions")
+async def upload_submission(assignment_id: int, student_code: str, scan_file: UploadFile = File(...), db: Session = Depends(get_db)):
+    assignment = db.get(models.Assignment, assignment_id)
+    student = db.query(models.Student).filter_by(student_code=student_code).one_or_none()
+    if assignment is None or student is None:
+        raise HTTPException(status_code=404, detail="assignment or student not found")
+    suffix = Path(scan_file.filename or "scan.png").suffix or ".png"
+    output = _data_root() / "scans" / f"submission_{assignment_id}_{student.student_code}{suffix}"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(await scan_file.read())
+    submission = models.Submission(assignment_id=assignment_id, student_id=student.id, scan_file_path=str(output), status="uploaded")
+    db.add(submission)
+    db.commit()
+    db.refresh(submission)
+    return {"id": submission.id, "status": submission.status}
+
+
+@router.get("/submissions/{submission_id}")
+def get_submission(submission_id: int, db: Session = Depends(get_db)):
+    submission = db.get(models.Submission, submission_id)
+    if submission is None:
+        raise HTTPException(status_code=404, detail="submission not found")
+    return {
+        "id": submission.id,
+        "status": submission.status,
+        "student": {"id": submission.student.id, "student_code": submission.student.student_code, "display_name": submission.student.display_name},
+        "assignment_id": submission.assignment_id,
+        "results": [_result_payload(result) for result in sorted(submission.grading_results, key=lambda item: item.question.question_no)],
+    }
+
+
+def _expected_answers(scan_path: str) -> dict:
+    sidecar = Path(scan_path).with_suffix(Path(scan_path).suffix + ".json")
+    if sidecar.exists():
+        return json.loads(sidecar.read_text())
+    return {}
+
+
+@router.post("/submissions/{submission_id}/recognize")
+def recognize_submission(submission_id: int, db: Session = Depends(get_db)):
+    submission = db.get(models.Submission, submission_id)
+    if submission is None or submission.assignment.template is None:
+        raise HTTPException(status_code=404, detail="submission or template not found")
+    settings = get_settings()
+    expected = _expected_answers(submission.scan_file_path)
+    try:
+        ocr = build_ocr_adapter(settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    crop_dir = _data_root() / "generated" / "crops" / f"submission_{submission.id}"
+    preprocess_dir = _data_root() / "generated" / "preprocessed" / f"submission_{submission.id}"
+    template = submission.assignment.template
+    for question in submission.assignment.questions:
+        region = next((item for item in template.question_regions if int(item["question_no"]) == question.question_no), None)
+        if region is None:
+            continue
+        crop_path = crop_dir / f"q{question.question_no}.png"
+        save_crop(submission.scan_file_path, region, crop_path)
+        question_type = question.question_type.lower()
+        preprocess_profile = "formula" if question_type in FORMULA_QUESTION_TYPES else "text"
+        ocr_input = preprocess_image(
+            crop_path,
+            preprocess_dir / f"q{question.question_no}.png",
+            mode=settings.ocr_preprocess_mode,
+            profile=preprocess_profile,
+        ).path
+        context = {
+            "question_no": question.question_no,
+            "question_type": question.question_type,
+            "knowledge_point": question.knowledge_point,
+            "expected_text": expected.get(str(question.question_no), ""),
+        }
+        try:
+            ocr_result = ocr.recognize(ocr_input, context)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        result = db.query(models.GradingResult).filter_by(submission_id=submission.id, question_id=question.id).one_or_none()
+        if result is None:
+            result = models.GradingResult(submission_id=submission.id, question_id=question.id)
+        result.recognized_answer = ocr_result.text
+        result.confidence = ocr_result.confidence
+        result.needs_review = ocr_result.confidence < settings.ocr_review_confidence
+        result.answer_crop_path = str(crop_path)
+        db.add(result)
+    submission.status = "recognized"
+    db.commit()
+    return {"status": "recognized", "ocr_mode": ocr.mode}
+
+
+def _upsert_wrongbook(db: Session, submission: models.Submission, result: models.GradingResult) -> None:
+    existing = db.query(models.WrongbookItem).filter_by(grading_result_id=result.id).one_or_none()
+    final_correct = bool(result.teacher_override.get("is_correct")) if result.teacher_override else result.is_correct
+    if final_correct:
+        if existing:
+            db.delete(existing)
+        return
+    item = existing or models.WrongbookItem(
+        student_id=submission.student_id,
+        assignment_id=submission.assignment_id,
+        question_id=result.question_id,
+        grading_result_id=result.id,
+    )
+    item.question_crop_path = result.answer_crop_path
+    item.answer_crop_path = result.answer_crop_path
+    item.standard_answer = result.question.standard_answer
+    item.recognized_answer = result.recognized_answer
+    item.knowledge_point = result.question.knowledge_point
+    item.error_type = "answer_mismatch"
+    item.explanation = f"Review {result.question.knowledge_point} and compare with the standard answer."
+    item.practice_question = f"Try a similar problem for {result.question.knowledge_point}."
+    db.add(item)
+
+
+@router.post("/submissions/{submission_id}/grade")
+def grade_submission(submission_id: int, db: Session = Depends(get_db)):
+    submission = db.get(models.Submission, submission_id)
+    if submission is None:
+        raise HTTPException(status_code=404, detail="submission not found")
+    settings = get_settings()
+    for result in submission.grading_results:
+        grade = grade_answer(result.recognized_answer, result.question.standard_answer, result.question.question_type, result.question.max_score)
+        result.is_correct = grade.is_correct
+        result.score = grade.score
+        result.confidence = min(result.confidence, grade.confidence)
+        result.grading_reason = grade.reason
+        result.needs_review = grade.needs_review or result.confidence < settings.ocr_review_confidence
+        db.add(result)
+        _upsert_wrongbook(db, submission, result)
+    submission.status = "graded"
+    db.commit()
+    return {"status": "graded", "grading_mode": get_settings().grading_mode}
+
+
+@router.patch("/grading-results/{grading_result_id}")
+def update_grading_result(grading_result_id: int, payload: TeacherOverrideRequest, db: Session = Depends(get_db)):
+    result = db.get(models.GradingResult, grading_result_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="grading result not found")
+    override = payload.teacher_override.model_dump()
+    result.teacher_override = override
+    result.is_correct = override["is_correct"]
+    result.score = override["score"]
+    result.grading_reason = override.get("comment", "teacher override")
+    result.needs_review = False
+    result.submission.status = "reviewed"
+    _upsert_wrongbook(db, result.submission, result)
+    db.commit()
+    db.refresh(result)
+    return _result_payload(result)

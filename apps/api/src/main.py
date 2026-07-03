@@ -1,0 +1,41 @@
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from src.config import get_settings
+from src.db import models  # noqa: F401
+from src.db.session import Base, engine
+from src.routers import analytics, assignments, submissions, wrongbooks
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(title="AI Wrongbook Demo API")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.include_router(assignments.router)
+app.include_router(submissions.router)
+app.include_router(analytics.router)
+app.include_router(wrongbooks.router)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/meta")
+def meta():
+    settings = get_settings()
+    return {
+        "ocr_mode": settings.ocr_mode,
+        "math_ocr_mode": settings.math_ocr_mode,
+        "ocr_preprocess_mode": settings.ocr_preprocess_mode,
+        "ocr_model_root": str(settings.ocr_model_root) if settings.ocr_model_root else None,
+        "formula_model_root": str(settings.formula_model_root) if settings.formula_model_root else None,
+        "ocr_review_confidence": settings.ocr_review_confidence,
+        "grading_mode": settings.grading_mode,
+    }
