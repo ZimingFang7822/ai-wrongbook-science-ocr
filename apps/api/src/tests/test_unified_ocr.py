@@ -248,6 +248,58 @@ def test_formula_inside_answer_region_keeps_answer_semantics(tmp_path: Path):
     assert formula_answer["subtype"] == "formula_answer"
     assert formula_answer["content_type"] == "latex"
     assert set(formula_answer["metadata"]["semantic_tags"]) >= {"answer", "formula"}
+    text_answer = next(item for item in result["elements"] if item["ocr_text"] == "\u7b54\uff1a36")
+    assert text_answer["type"] == "answer"
+    assert text_answer["subtype"] == "student_answer"
+    assert text_answer["content_type"] == "text"
+    assert set(text_answer["metadata"]["semantic_tags"]) >= {"answer", "text"}
+
+
+def test_mixed_text_formula_answer_is_tagged_hybrid(tmp_path: Path):
+    image_path = _blank_page(tmp_path, "hybrid_answer.png")
+    lines = [
+        OCRLine("1. compute area", 0.98, 100, 160, 360, 200),
+        OCRLine("\u7b54\uff1a\u66f4\u6362\u9762\u79ef\u662f11940m2", 0.95, 120, 280, 420, 320),
+    ]
+    partition = PartitionResult(
+        page_width=1000,
+        page_height=1400,
+        content_bbox=(0, 0, 1000, 1400),
+        student_id_region={"x": 0, "y": 0, "w": 1, "h": 1},
+        question_regions=[{"question_no": 1, "x": 80, "y": 140, "w": 500, "h": 320}],
+        question_partitions=[
+            QuestionPartition(
+                question_no=1,
+                question_region={"question_no": 1, "x": 80, "y": 140, "w": 500, "h": 320},
+                prompt_region={"x": 80, "y": 140, "w": 500, "h": 90},
+                answer_region={"x": 100, "y": 240, "w": 360, "h": 180},
+                diagram_regions=[],
+                debug={},
+            )
+        ],
+        debug={"anchor_count": 1, "column_bands": [[0, 1000]], "missing_question_nos": [], "layout_blocks": []},
+    )
+
+    class FakeDetector:
+        def partition(self, image_path, expected_question_nos=None):
+            return partition
+
+    processor = UnifiedScienceOCRProcessor(
+        partition_detector=FakeDetector(),
+        line_source=FakeLineSource(lines),
+        ocr_adapter=FakeOCRAdapter(),
+        review_confidence=0.75,
+        project_root=tmp_path,
+    )
+
+    result = processor.run(image_path, expected_question_nos=[1], subject_hint="math")
+
+    hybrid_answer = next(item for item in result["elements"] if item["ocr_text"] == "\u7b54\uff1a\u66f4\u6362\u9762\u79ef\u662f11940m2")
+    assert hybrid_answer["type"] == "answer"
+    assert hybrid_answer["subtype"] == "hybrid_answer"
+    assert hybrid_answer["content_type"] == "text"
+    assert hybrid_answer["latex"] is None
+    assert set(hybrid_answer["metadata"]["semantic_tags"]) >= {"answer", "hybrid"}
 
 
 def test_colored_midline_marking_is_not_split_as_inline_answer(tmp_path: Path):

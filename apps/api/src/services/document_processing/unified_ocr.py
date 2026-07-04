@@ -590,7 +590,8 @@ class UnifiedScienceOCRProcessor:
         metadata: dict | None = None,
     ) -> StructuredElement:
         text = line.text.strip()
-        if self._looks_like_formula(text):
+        content_shape = self._content_shape(text)
+        if content_shape == "formula":
             if element_type == "answer":
                 return self._make_semantic_formula_element(
                     path=path,
@@ -627,6 +628,18 @@ class UnifiedScienceOCRProcessor:
                     column_index=column_index,
                     metadata=self._append_semantic_tags(metadata, element_type, "formula"),
                 )
+        if content_shape == "hybrid" and element_type == "answer":
+            return self._make_text_element(
+                path=path,
+                line=line,
+                element_type="answer",
+                subtype="hybrid_answer",
+                parent_question_id=parent_question_id,
+                subject_hint=subject_hint,
+                artifacts_root=artifacts_root,
+                column_index=column_index,
+                metadata=self._append_semantic_tags(metadata, "answer", "hybrid"),
+            )
         if element_type == "formula":
             return self._make_formula_element(
                 path=path,
@@ -646,6 +659,8 @@ class UnifiedScienceOCRProcessor:
             "analysis": "analysis_text",
             "blank": "blank_marker",
         }.get(element_type, "text_line")
+        if element_type == "answer":
+            metadata = self._append_semantic_tags(metadata, "answer", "text")
         return self._make_text_element(
             path=path,
             line=line,
@@ -805,6 +820,9 @@ class UnifiedScienceOCRProcessor:
         risk_flags = list(extra_risk_flags or [])
         if confidence < self.review_confidence:
             risk_flags.append("low_confidence")
+        normalized_metadata = metadata
+        if element_type == "answer":
+            normalized_metadata = self._append_semantic_tags(metadata, "answer", "text")
         region = self._bbox_to_region(bbox)
         return StructuredElement(
             element_id="",
@@ -824,7 +842,7 @@ class UnifiedScienceOCRProcessor:
             need_human_check=confidence < self.review_confidence,
             source="mixed_line_split",
             column_index=column_index,
-            metadata=metadata,
+            metadata=normalized_metadata,
         )
 
     def _make_region_element(
@@ -1080,7 +1098,14 @@ class UnifiedScienceOCRProcessor:
 
     def _overlay_label(self, item: StructuredElement) -> str:
         tags = set((item.metadata or {}).get("semantic_tags", []))
-        if item.type in {"answer", "analysis", "stem"} and "formula" in tags:
+        if item.type == "answer":
+            if "hybrid" in tags:
+                return "answer|hybrid"
+            if "formula" in tags:
+                return "answer|formula"
+            if "text" in tags:
+                return "answer|text"
+        if item.type in {"analysis", "stem"} and "formula" in tags:
             return f"{item.type}|formula"
         return item.type
 
@@ -1098,6 +1123,29 @@ class UnifiedScienceOCRProcessor:
         if any(token in text for token in ("\u221a", "\u00d7", "\u2713", "\u2717")):
             return True
         return re.fullmatch(r"[\+\-]?\d+(\.\d+)?\s*(?:\u5206)?", text) is not None
+
+    def _content_shape(self, text: str) -> str:
+        stripped = text.strip()
+        if not stripped or not self._looks_like_formula(stripped):
+            return "text"
+        compact = re.sub(r"\s+", "", stripped)
+        if not compact:
+            return "text"
+        cjk_count = len(re.findall(r"[\u4e00-\u9fff]", compact))
+        latin_count = len(re.findall(r"[A-Za-z]", compact))
+        digit_count = len(re.findall(r"\d", compact))
+        operator_count = sum(1 for char in compact if char in FORMULA_SIGNS or char in {"\u00d7", "\u00f7", "\u00b1"})
+        formula_ratio = (latin_count + digit_count + operator_count) / len(compact)
+        has_formula_anchor = operator_count > 0 or re.search(r"\d\s*[A-Za-z]|[A-Za-z]\s*\d", stripped) is not None
+        if cjk_count == 0 and formula_ratio >= 0.35:
+            return "formula"
+        if cjk_count <= 1 and has_formula_anchor and formula_ratio >= 0.45:
+            return "formula"
+        if cjk_count > 0 and has_formula_anchor:
+            return "hybrid"
+        if cjk_count > 0 and formula_ratio >= 0.55:
+            return "hybrid"
+        return "formula"
 
     def _looks_like_formula(self, text: str) -> bool:
         if any(char in FORMULA_SIGNS for char in text):
