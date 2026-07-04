@@ -223,6 +223,13 @@ class HybridPartitionDetector:
         student_region = self._detect_student_region(lines, image.size, content_bbox)
         anchors = self._select_anchors(lines, content_bbox, expected_question_nos)
         anchors = self._inject_gap_based_anchors(lines, anchors, expected_question_nos or [], student_region, content_bbox)
+        anchors = self._infer_prefix_anchor_without_expected(
+            anchors,
+            lines,
+            expected_question_nos or [],
+            student_region,
+            content_bbox,
+        )
         column_bands = self._build_column_bands(anchors, content_bbox)
         anchors = self._assign_columns(anchors, column_bands)
         anchors = self._inject_prefix_anchor(anchors, lines, expected_question_nos or [], student_region, content_bbox)
@@ -510,6 +517,65 @@ class HybridPartitionDetector:
             source="synthetic_prefix",
             synthetic=True,
             column_index=first_anchor.column_index,
+        )
+        return self._dedupe_anchors(anchors + [synthetic])
+
+    def _infer_prefix_anchor_without_expected(
+        self,
+        anchors: list[AnchorCandidate],
+        lines: list[OCRLine],
+        expected_question_nos: list[int],
+        student_region: dict,
+        content_bbox: tuple[int, int, int, int],
+    ) -> list[AnchorCandidate]:
+        if expected_question_nos or not anchors:
+            return anchors
+        first_anchor = min(anchors, key=lambda item: (item.y1, item.x1))
+        if first_anchor.question_no <= 1:
+            return anchors
+        region_top = max(content_bbox[1], student_region["y"] + student_region["h"] + 48)
+        prefix_lines = [
+            line
+            for line in lines
+            if line.y2 >= region_top
+            and line.y1 < first_anchor.y1 - 12
+            and line.x1 <= first_anchor.line.x1 + 120
+        ]
+        if len(prefix_lines) < 2:
+            return anchors
+        content_width = max(1, content_bbox[2] - content_bbox[0])
+        candidate_lines = [
+            line
+            for line in prefix_lines
+            if self._is_prompt_like_line(line, content_width)
+            or self._is_answer_like_line(line, content_width)
+            or len(line.text.strip()) >= 8
+            or line.width >= content_width * 0.3
+        ]
+        if len(candidate_lines) < 2:
+            return anchors
+        blocks = self._build_prompt_blocks(candidate_lines)
+        if not blocks:
+            return anchors
+        block = blocks[0]
+        if block[3] - block[1] < 64:
+            return anchors
+        synthetic_line = OCRLine(
+            text=f"{first_anchor.question_no - 1}.",
+            score=1,
+            x1=min(block[0], first_anchor.x1),
+            y1=block[1],
+            x2=min(block[2], max(block[0] + 140, first_anchor.x1 + 120)),
+            y2=min(block[3], first_anchor.y1 - 18),
+        )
+        if synthetic_line.y2 <= synthetic_line.y1:
+            return anchors
+        synthetic = AnchorCandidate(
+            question_no=first_anchor.question_no - 1,
+            line=synthetic_line,
+            strength=0,
+            source="synthetic_prefix_inferred",
+            synthetic=True,
         )
         return self._dedupe_anchors(anchors + [synthetic])
 
@@ -810,6 +876,8 @@ class HybridPartitionDetector:
             return False
         if any(pattern.match(text) for pattern in OPTION_PATTERNS):
             return True
+        if text.endswith(("?", "？")):
+            return True
         if any(keyword in text for keyword in PROMPT_KEYWORDS):
             return True
         punctuation_hits = sum(text.count(mark) for mark in "，。？！：；【】")
@@ -853,11 +921,16 @@ class HybridPartitionDetector:
         answer_lines: list[OCRLine],
         scope_layout_blocks: list[LayoutBlock],
     ) -> tuple[list[dict], list[dict]]:
-        layout_diagrams = [
-            _clip_region(block.to_region(), region)
-            for block in scope_layout_blocks
-            if block.label in DIAGRAM_BLOCK_LABELS and block.score >= 0.2
-        ]
+        layout_diagrams: list[dict] = []
+        answer_components: list[dict] = []
+        for block in scope_layout_blocks:
+            if block.label not in DIAGRAM_BLOCK_LABELS or block.score < 0.2:
+                continue
+            block_region = _clip_region(block.to_region(), region)
+            if self._is_text_dense_region(block_region, scope_lines):
+                answer_components.append(block_region)
+                continue
+            layout_diagrams.append(block_region)
         layout_text_regions = [
             _clip_region(block.to_region(), region)
             for block in scope_layout_blocks
@@ -880,7 +953,6 @@ class HybridPartitionDetector:
         prompt_bbox = _bbox_from_lines(prompt_lines) if prompt_lines else None
         answer_bbox = _bbox_from_lines(answer_lines) if answer_lines else None
         diagram_regions: list[dict] = list(layout_diagrams)
-        answer_components: list[dict] = []
         min_area = max(40, int(region["w"] * region["h"] * 0.0004))
         for bbox in components:
             x1, y1, x2, y2, area = bbox
@@ -896,9 +968,15 @@ class HybridPartitionDetector:
             if (width_ratio > 0.72 or height_ratio > 0.78) and fill_ratio < 0.18:
                 continue
             if layout_diagram_overlap > 0.15:
+                if self._is_text_dense_region(full_box, scope_lines):
+                    answer_components.append(full_box)
+                    continue
                 diagram_regions.append(full_box)
                 continue
             if layout_text_overlap > 0.14 and color_ratio < 0.12:
+                answer_components.append(full_box)
+                continue
+            if self._is_text_dense_region(full_box, scope_lines):
                 answer_components.append(full_box)
                 continue
             if answer_lines and prompt_bbox is not None and _iou(full_box, _region_from_bbox(prompt_bbox)) > 0.2 and width_ratio > 0.58:
@@ -1051,6 +1129,29 @@ class HybridPartitionDetector:
         if answer_bbox is not None and _iou(box, _region_from_bbox(answer_bbox)) > 0.15:
             return False
         return False
+
+    def _is_text_dense_region(self, region: dict, scope_lines: list[OCRLine]) -> bool:
+        if region["w"] <= 0 or region["h"] <= 0:
+            return False
+        overlapping = [
+            line
+            for line in scope_lines
+            if _line_overlaps_region(line, region, min_ratio=0.3)
+        ]
+        if len(overlapping) < 3:
+            return False
+        region_area = max(1, region["w"] * region["h"])
+        covered_area = 0
+        informative_lines = 0
+        for line in overlapping:
+            overlap_w = min(line.x2, region["x"] + region["w"]) - max(line.x1, region["x"])
+            overlap_h = min(line.y2, region["y"] + region["h"]) - max(line.y1, region["y"])
+            if overlap_w <= 0 or overlap_h <= 0:
+                continue
+            covered_area += overlap_w * overlap_h
+            if len(line.text.strip()) >= 3:
+                informative_lines += 1
+        return informative_lines >= 2 and covered_area / region_area >= 0.08
 
     def _build_answer_region(
         self,

@@ -49,3 +49,11 @@ class TeacherOverride(BaseModel):
 
 class TeacherOverrideRequest(BaseModel):
     teacher_override: TeacherOverride
+
+
+class StructuredOCRRequest(BaseModel):
+    scan_path: str
+    question_nos: list[int] = Field(default_factory=list)
+    subject_hint: str = "unknown"
+    save_artifacts: bool = True
+    output_dir: str | None = None

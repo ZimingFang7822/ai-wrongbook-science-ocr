@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from src.config import get_settings
 from src.db import models  # noqa: F401
 from src.db.session import Base, engine
-from src.routers import analytics, assignments, submissions, wrongbooks
+from src.routers import analytics, assignments, ocr, submissions, wrongbooks
 
 Base.metadata.create_all(bind=engine)
 
@@ -20,6 +20,7 @@ app.include_router(assignments.router)
 app.include_router(submissions.router)
 app.include_router(analytics.router)
 app.include_router(wrongbooks.router)
+app.include_router(ocr.router)
 
 
 @app.get("/health")

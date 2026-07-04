@@ -70,6 +70,28 @@ def test_hybrid_partition_infers_leading_question_when_first_anchor_is_missing(t
     assert result.question_regions[0]["y"] < result.question_regions[1]["y"]
 
 
+def test_hybrid_partition_infers_q1_without_expected_numbers(tmp_path: Path):
+    image_path = _blank_page(tmp_path)
+    detector = HybridPartitionDetector(
+        ocr_source=FakeOCRSource(
+            [
+                OCRLine("\u59d3\u540d\uff1a\u5f20\u4e09", 0.99, 120, 60, 360, 100),
+                OCRLine("\u957f\u65b9\u4f53\u7684\u8868\u9762\u79ef", 0.98, 260, 140, 620, 182),
+                OCRLine("\u5546\u573a\u91cc\u4e2d\u592e\u7a7a\u8c03\u7684\u901a\u98ce\u7ba1\u662f\u957f\u65b9\u4f53\u5f62\u72b6", 0.97, 90, 220, 760, 260),
+                OCRLine("\u5236\u4f5c\u4e00\u8282\u901a\u98ce\u7ba1\u81f3\u5c11\u7528\u94c1\u677f\u591a\u5c11\u5e73\u65b9\u7c73\uff1f", 0.97, 92, 276, 780, 318),
+                OCRLine("1.2x0.4x4", 0.94, 180, 340, 420, 378),
+                OCRLine("2. second question", 0.98, 92, 620, 420, 660),
+                OCRLine("answer 84", 0.97, 125, 700, 360, 740),
+            ]
+        )
+    )
+
+    result = detector.partition(image_path)
+
+    assert [region["question_no"] for region in result.question_regions][:2] == [1, 2]
+    assert result.debug["anchors"][0]["source"] == "synthetic_prefix_inferred"
+
+
 def test_auto_partition_endpoint_can_save_template(tmp_path: Path, monkeypatch):
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
