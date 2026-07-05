@@ -7,7 +7,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     database_url: str = "sqlite:///./wrongbook.db"
     ocr_mode: str = "mock"
-    math_ocr_mode: str = "none"
+    math_ocr_mode: str = "texteller"
+    ocr_formula_fallback_mode: str = "hmer"
+    ocr_subject_profile: str = "auto"
     ocr_preprocess_mode: str = "auto"
     ocr_model_root: Path | None = None
     formula_model_root: Path | None = None

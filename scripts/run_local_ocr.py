@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT / "apps/api"))
 
 from PIL import Image  # noqa: E402
 from src.services.document_processing.image_preprocessor import preprocess_image  # noqa: E402
-from src.services.ocr.formula_ocr import PaddleFormulaOCRAdapter, Pix2TexOCRAdapter  # noqa: E402
+from src.services.ocr.formula_ocr import PaddleFormulaOCRAdapter, Pix2TexOCRAdapter, TexTellerOCRAdapter  # noqa: E402
 from src.services.ocr.paddle_ocr import PaddleOCRAdapter  # noqa: E402
 
 
@@ -174,6 +174,8 @@ def run_formula_ocr(
     input_path = _prepare_image(image_path, output_path, crop, preprocess, profile="formula")
     if formula_engine == "pix2tex":
         adapter = Pix2TexOCRAdapter(cache_dir=model_root / "pix2tex")
+    elif formula_engine == "texteller":
+        adapter = TexTellerOCRAdapter(cache_dir=model_root / "texteller", model_dir=model_root / "texteller")
     else:
         adapter = PaddleFormulaOCRAdapter(cache_dir=model_root / "paddle_formula")
     result = adapter.recognize(input_path, {"question_type": "math_formula"})
@@ -211,7 +213,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--formula-engine",
-        choices=["hmer", "mathhandwriting", "paddle_formula", "pix2tex"],
+        choices=["hmer", "mathhandwriting", "paddle_formula", "pix2tex", "texteller"],
         default="hmer",
         help="Formula OCR backend. Defaults to hmer/PP-FormulaNet.",
     )

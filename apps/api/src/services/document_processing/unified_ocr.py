@@ -10,6 +10,7 @@ from PIL import Image, ImageDraw, ImageOps
 from src.services.document_processing.auto_partition import HybridPartitionDetector, OCRLine, PartitionResult
 from src.services.document_processing.region_cropper import save_crop
 from src.services.ocr.base import OCRAdapter
+from src.services.ocr.science_postprocess import infer_subject, normalize_science_text
 
 
 QUESTION_NO_RE = re.compile(r"^\s*((?:\u7b2c)?\s*\d{1,3}\s*[\.\u3001\uFF0E\u9898:]?)")
@@ -629,7 +630,7 @@ class UnifiedScienceOCRProcessor:
                     metadata=self._append_semantic_tags(metadata, element_type, "formula"),
                 )
         if content_shape == "hybrid" and element_type == "answer":
-            return self._make_text_element(
+            return self._make_hybrid_element(
                 path=path,
                 line=line,
                 element_type="answer",
@@ -639,6 +640,22 @@ class UnifiedScienceOCRProcessor:
                 artifacts_root=artifacts_root,
                 column_index=column_index,
                 metadata=self._append_semantic_tags(metadata, "answer", "hybrid"),
+            )
+        if content_shape == "hybrid" and element_type in {"stem", "analysis", "sub_question"}:
+            return self._make_hybrid_element(
+                path=path,
+                line=line,
+                element_type=element_type,
+                subtype={
+                    "stem": "hybrid_prompt",
+                    "analysis": "hybrid_analysis",
+                    "sub_question": "hybrid_sub_question",
+                }.get(element_type, "hybrid_text"),
+                parent_question_id=parent_question_id,
+                subject_hint=subject_hint,
+                artifacts_root=artifacts_root,
+                column_index=column_index,
+                metadata=self._append_semantic_tags(metadata, element_type, "hybrid"),
             )
         if element_type == "formula":
             return self._make_formula_element(
@@ -723,11 +740,16 @@ class UnifiedScienceOCRProcessor:
             except RuntimeError:
                 risk_flags.append("formula_ocr_failed")
             else:
-                if formula_result.text.strip():
-                    latex = formula_result.text.strip()
-                    ocr_text = latex
+                if formula_result.resolved_text():
+                    latex = (formula_result.latex or formula_result.resolved_text()).strip()
+                    ocr_text = formula_result.resolved_text()
                     confidence = min(1.0, max(confidence, formula_result.confidence))
+                    risk_flags.extend(flag for flag in formula_result.risk_flags if flag not in risk_flags)
                     source = f"{source}+formula"
+                    metadata = {
+                        **(metadata or {}),
+                        **formula_result.to_metadata(),
+                    }
                 else:
                     risk_flags.append("formula_ocr_empty")
 
@@ -800,6 +822,81 @@ class UnifiedScienceOCRProcessor:
             source="paddle_line",
             column_index=column_index,
             metadata=metadata,
+        )
+
+    def _make_hybrid_element(
+        self,
+        path: Path,
+        line: OCRLine,
+        element_type: str,
+        subtype: str,
+        parent_question_id: str | None,
+        subject_hint: str,
+        artifacts_root: Path | None,
+        column_index: int | None = None,
+        metadata: dict | None = None,
+    ) -> StructuredElement:
+        crop_region = {"x": line.x1, "y": line.y1, "w": line.x2 - line.x1, "h": line.y2 - line.y1}
+        image_patch = self._save_patch(path, crop_region, artifacts_root, prefix=f"{element_type}_hybrid")
+        confidence = line.score
+        text = line.text.strip()
+        latex = None
+        source = "paddle_line"
+        risk_flags: list[str] = []
+        hybrid_metadata = dict(metadata or {})
+
+        if self.ocr_adapter is not None and image_patch is not None:
+            try:
+                hybrid_result = self.ocr_adapter.recognize(
+                    image_patch,
+                    {
+                        "question_type": "hybrid",
+                        "subject_hint": subject_hint,
+                        "element_type": element_type,
+                    },
+                )
+            except RuntimeError:
+                hybrid_result = None
+                risk_flags.append("hybrid_ocr_failed")
+            else:
+                if hybrid_result.resolved_text():
+                    text = hybrid_result.resolved_text()
+                    latex = hybrid_result.latex
+                    confidence = min(1.0, max(confidence, hybrid_result.confidence))
+                    risk_flags.extend(flag for flag in hybrid_result.risk_flags if flag not in risk_flags)
+                    source = f"{source}+hybrid"
+                    hybrid_metadata.update(hybrid_result.to_metadata())
+                else:
+                    risk_flags.append("hybrid_ocr_empty")
+
+        if source == "paddle_line":
+            normalization = normalize_science_text(text, subject_hint=subject_hint)
+            text = normalization.text
+            risk_flags.extend(flag for flag in normalization.risk_flags if flag not in risk_flags)
+            hybrid_metadata.update(normalization.metadata)
+
+        if confidence < self.review_confidence:
+            risk_flags.append("low_confidence")
+        hybrid_metadata = self._append_semantic_tags(hybrid_metadata, "hybrid")
+        return StructuredElement(
+            element_id="",
+            page_id=1,
+            type=element_type,
+            subtype=subtype,
+            subject_type=self._infer_subject_type(text, subject_hint),
+            content_type="mixed_text_formula",
+            bbox=[line.x1, line.y1, line.x2, line.y2],
+            reading_order=0,
+            parent_question_id=parent_question_id,
+            ocr_text=text,
+            latex=latex,
+            confidence=round(confidence, 4),
+            risk_flags=risk_flags,
+            image_patch=image_patch,
+            need_human_check=confidence < self.review_confidence or bool(risk_flags),
+            source=source,
+            column_index=column_index,
+            metadata=hybrid_metadata,
         )
 
     def _make_text_element_from_bbox(
@@ -1064,7 +1161,7 @@ class UnifiedScienceOCRProcessor:
                 result = None
             else:
                 if result.text.strip():
-                    return result.text.strip()
+                    return result.resolved_text()
         try:
             segments = self.line_source.extract_lines(crop_path)
         except Exception:
@@ -1154,6 +1251,8 @@ class UnifiedScienceOCRProcessor:
             return True
         if re.search(r"[A-Za-z]\s*\d|\d\s*[A-Za-z]", text):
             return True
+        if re.search(r"\b(?:m/s|kg/m|CO2|H2O|NaCl|CH4|SO4)\b", text):
+            return True
         return False
 
     def _option_subtype(self, text: str) -> str:
@@ -1168,13 +1267,8 @@ class UnifiedScienceOCRProcessor:
         normalized_hint = self._normalize_subject(subject_hint)
         if normalized_hint != "unknown":
             return normalized_hint
-        if any(keyword in text for keyword in CHEMISTRY_KEYWORDS):
-            return "chemistry"
-        if any(keyword in text for keyword in PHYSICS_KEYWORDS):
-            return "physics"
-        if self._looks_like_formula(text):
-            return "math"
-        return "unknown"
+        inferred = infer_subject(text, subject_hint)
+        return inferred if inferred != "auto" else "unknown"
 
     def _normalize_subject(self, subject_hint: str) -> str:
         normalized = subject_hint.strip().lower()

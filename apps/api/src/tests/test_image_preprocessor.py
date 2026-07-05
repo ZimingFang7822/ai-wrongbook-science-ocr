@@ -3,7 +3,11 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageDraw
 
-from src.services.document_processing.image_preprocessor import detect_content_bbox, preprocess_image
+from src.services.document_processing.image_preprocessor import (
+    detect_content_bbox,
+    preprocess_image,
+    preprocess_image_variants,
+)
 
 
 def test_detect_content_bbox_trims_white_margin():
@@ -41,3 +45,30 @@ def test_preprocess_image_rejects_invalid_mode(tmp_path: Path):
 
     with pytest.raises(ValueError, match="unsupported preprocess mode"):
         preprocess_image(input_path, tmp_path / "out.png", mode="deskew")
+
+
+def test_formula_profile_keeps_rgb_output(tmp_path: Path):
+    input_path = tmp_path / "formula.png"
+    image = Image.new("RGB", (80, 40), color="white")
+    draw = ImageDraw.Draw(image)
+    draw.text((8, 8), "m2", fill="black")
+    image.save(input_path)
+
+    result = preprocess_image(input_path, tmp_path / "formula_out.png", mode="auto", profile="formula")
+    processed = Image.open(result.path)
+
+    assert processed.mode == "RGB"
+
+
+def test_preprocess_variants_generate_retry_set(tmp_path: Path):
+    input_path = tmp_path / "hybrid.png"
+    image = Image.new("RGB", (100, 40), color="white")
+    draw = ImageDraw.Draw(image)
+    draw.text((6, 6), "CO2 + H2O", fill="black")
+    image.save(input_path)
+
+    variants = preprocess_image_variants(input_path, tmp_path / "variants", profile="hybrid")
+
+    assert len(variants) == 3
+    assert all(item.path.exists() for item in variants)
+    assert any("binary_sharp" in item.operations for item in variants)

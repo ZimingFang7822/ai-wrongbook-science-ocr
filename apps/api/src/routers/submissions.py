@@ -8,8 +8,11 @@ from src.config import get_settings
 from src.db import models
 from src.db.session import get_db
 from src.schemas import TeacherOverrideRequest
+from src.services.document_processing.auto_partition import HybridPartitionDetector, PaddleOCRLineSource
+from src.services.document_processing.doclayout import DocLayoutYoloBlockSource
 from src.services.document_processing.image_preprocessor import preprocess_image
 from src.services.document_processing.region_cropper import save_crop
+from src.services.document_processing.unified_ocr import UnifiedScienceOCRProcessor
 from src.services.grading.rules import grade_answer
 from src.services.ocr.factory import FORMULA_QUESTION_TYPES, build_ocr_adapter
 
@@ -94,8 +97,8 @@ def _expected_answers(scan_path: str) -> dict:
 @router.post("/submissions/{submission_id}/recognize")
 def recognize_submission(submission_id: int, db: Session = Depends(get_db)):
     submission = db.get(models.Submission, submission_id)
-    if submission is None or submission.assignment.template is None:
-        raise HTTPException(status_code=404, detail="submission or template not found")
+    if submission is None:
+        raise HTTPException(status_code=404, detail="submission not found")
     settings = get_settings()
     expected = _expected_answers(submission.scan_file_path)
     try:
@@ -104,42 +107,129 @@ def recognize_submission(submission_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     crop_dir = _data_root() / "generated" / "crops" / f"submission_{submission.id}"
     preprocess_dir = _data_root() / "generated" / "preprocessed" / f"submission_{submission.id}"
+    structured_output_dir = _data_root() / "generated" / "structured_ocr" / f"submission_{submission.id}"
+    structured_answers = _recognize_structured_answers(submission, settings, ocr, structured_output_dir)
     template = submission.assignment.template
     for question in submission.assignment.questions:
-        region = next((item for item in template.question_regions if int(item["question_no"]) == question.question_no), None)
-        if region is None:
-            continue
-        crop_path = crop_dir / f"q{question.question_no}.png"
-        save_crop(submission.scan_file_path, region, crop_path)
-        question_type = question.question_type.lower()
-        preprocess_profile = "formula" if question_type in FORMULA_QUESTION_TYPES else "text"
-        ocr_input = preprocess_image(
-            crop_path,
-            preprocess_dir / f"q{question.question_no}.png",
-            mode=settings.ocr_preprocess_mode,
-            profile=preprocess_profile,
-        ).path
-        context = {
-            "question_no": question.question_no,
-            "question_type": question.question_type,
-            "knowledge_point": question.knowledge_point,
-            "expected_text": expected.get(str(question.question_no), ""),
-        }
-        try:
-            ocr_result = ocr.recognize(ocr_input, context)
-        except RuntimeError as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        region = None
+        if template is not None:
+            region = next((item for item in template.question_regions if int(item["question_no"]) == question.question_no), None)
+        crop_path = None
+        if region is not None:
+            crop_path = crop_dir / f"q{question.question_no}.png"
+            save_crop(submission.scan_file_path, region, crop_path)
+
         result = db.query(models.GradingResult).filter_by(submission_id=submission.id, question_id=question.id).one_or_none()
         if result is None:
             result = models.GradingResult(submission_id=submission.id, question_id=question.id)
-        result.recognized_answer = ocr_result.text
-        result.confidence = ocr_result.confidence
-        result.needs_review = ocr_result.confidence < settings.ocr_review_confidence
-        result.answer_crop_path = str(crop_path)
+        structured_answer = structured_answers.get(question.question_no)
+        if structured_answer is not None and structured_answer["text"].strip():
+            result.recognized_answer = structured_answer["text"]
+            result.confidence = structured_answer["confidence"]
+            result.needs_review = structured_answer["needs_review"]
+        else:
+            if region is None or crop_path is None:
+                continue
+            ocr_result = _recognize_legacy_question(
+                submission=submission,
+                question=question,
+                settings=settings,
+                ocr=ocr,
+                expected=expected,
+                crop_path=crop_path,
+                preprocess_dir=preprocess_dir,
+            )
+            result.recognized_answer = ocr_result.text
+            result.confidence = ocr_result.confidence
+            result.needs_review = ocr_result.confidence < settings.ocr_review_confidence
+        result.answer_crop_path = str(crop_path) if crop_path is not None else None
         db.add(result)
     submission.status = "recognized"
     db.commit()
-    return {"status": "recognized", "ocr_mode": ocr.mode}
+    return {"status": "recognized", "ocr_mode": ocr.mode, "ocr_pipeline": "structured_preferred"}
+
+
+def _recognize_structured_answers(
+    submission: models.Submission,
+    settings,
+    ocr,
+    output_dir: Path,
+) -> dict[int, dict]:
+    question_numbers = [question.question_no for question in sorted(submission.assignment.questions, key=lambda item: item.question_no)]
+    if not question_numbers:
+        return {}
+    line_source = PaddleOCRLineSource(
+        cache_dir=settings.ocr_model_root or settings.project_root / "data" / "models" / "ocr" / "paddle"
+    )
+    detector = HybridPartitionDetector(
+        ocr_source=line_source,
+        layout_source=DocLayoutYoloBlockSource(
+            cache_dir=settings.layout_model_root or settings.project_root / "data" / "models" / "layout" / "doclayout_yolo",
+            repo_dir=settings.layout_repo_root or settings.project_root / "DocLayout-YOLO-main",
+        ),
+    )
+    processor = UnifiedScienceOCRProcessor(
+        partition_detector=detector,
+        line_source=line_source,
+        ocr_adapter=ocr,
+        review_confidence=settings.ocr_review_confidence,
+        project_root=settings.project_root,
+    )
+    payload = processor.run(
+        scan_path=submission.scan_file_path,
+        expected_question_nos=question_numbers,
+        subject_hint=submission.assignment.subject,
+        save_artifacts=True,
+        output_dir=output_dir,
+    )
+    grouped: dict[int, dict] = {}
+    for question in payload.get("question_bboxes", []):
+        question_no = int(question["question_no"])
+        question_id = question["question_id"]
+        items = [
+            element
+            for element in payload.get("elements", [])
+            if element.get("parent_question_id") == question_id and element.get("type") == "answer"
+        ]
+        items.sort(key=lambda item: (int(item.get("reading_order", 0)), item["bbox"][1], item["bbox"][0]))
+        if not items:
+            continue
+        confidences = [float(item.get("confidence", 0.0)) for item in items]
+        grouped[question_no] = {
+            "text": "\n".join(item.get("ocr_text", "").strip() for item in items if item.get("ocr_text", "").strip()),
+            "confidence": round(sum(confidences) / max(1, len(confidences)), 4),
+            "needs_review": any(bool(item.get("need_human_check")) for item in items),
+        }
+    return grouped
+
+
+def _recognize_legacy_question(
+    submission: models.Submission,
+    question: models.Question,
+    settings,
+    ocr,
+    expected: dict,
+    crop_path: Path,
+    preprocess_dir: Path,
+):
+    question_type = question.question_type.lower()
+    preprocess_profile = "formula" if question_type in FORMULA_QUESTION_TYPES else "text"
+    ocr_input = preprocess_image(
+        crop_path,
+        preprocess_dir / f"q{question.question_no}.png",
+        mode=settings.ocr_preprocess_mode,
+        profile=preprocess_profile,
+    ).path
+    context = {
+        "question_no": question.question_no,
+        "question_type": question.question_type,
+        "knowledge_point": question.knowledge_point,
+        "expected_text": expected.get(str(question.question_no), ""),
+    }
+    try:
+        return ocr.recognize(ocr_input, context)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 def _upsert_wrongbook(db: Session, submission: models.Submission, result: models.GradingResult) -> None:

@@ -34,6 +34,8 @@ def meta():
     return {
         "ocr_mode": settings.ocr_mode,
         "math_ocr_mode": settings.math_ocr_mode,
+        "ocr_formula_fallback_mode": settings.ocr_formula_fallback_mode,
+        "ocr_subject_profile": settings.ocr_subject_profile,
         "ocr_preprocess_mode": settings.ocr_preprocess_mode,
         "ocr_model_root": str(settings.ocr_model_root) if settings.ocr_model_root else None,
         "formula_model_root": str(settings.formula_model_root) if settings.formula_model_root else None,

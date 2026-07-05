@@ -1,7 +1,8 @@
 import os
 from pathlib import Path
 
-from src.services.ocr.base import OCRAdapter, OCRResult
+from src.services.ocr.base import OCRAdapter, OCRResult, OCRToken
+from src.services.ocr.science_postprocess import infer_subject, normalize_science_text
 
 
 class PaddleOCRAdapter(OCRAdapter):
@@ -52,10 +53,36 @@ class PaddleOCRAdapter(OCRAdapter):
         output = ocr.predict(str(path))
         text_scores = _extract_text_scores(output)
         if not text_scores:
-            return OCRResult(text="", confidence=0)
+            return OCRResult(text="", confidence=0, engine=self.mode)
         text = " ".join(item[0] for item in text_scores if item[0]).strip()
         confidence = sum(item[1] for item in text_scores) / len(text_scores)
-        return OCRResult(text=text, confidence=round(float(confidence), 4))
+        context = context or {}
+        subject_hint = str(context.get("subject_hint") or context.get("subject_type") or "auto")
+        normalization = normalize_science_text(text, subject_hint=subject_hint)
+        tokens = [
+            OCRToken(
+                text=item[0],
+                kind="raw_text",
+                normalized=item[0],
+                confidence=round(float(item[1]), 4),
+            )
+            for item in text_scores
+            if item[0]
+        ]
+        return OCRResult(
+            text=text,
+            confidence=round(float(confidence), 4),
+            normalized_text=normalization.text,
+            engine=self.mode,
+            tokens=tokens if tokens else normalization.tokens,
+            alternatives=normalization.alternatives,
+            risk_flags=normalization.risk_flags,
+            subject_hints=[infer_subject(text, subject_hint)],
+            metadata={
+                "backend": self.mode,
+                "segment_count": len(text_scores),
+            },
+        )
 
 
 def _extract_text_scores(output) -> list[tuple[str, float]]:

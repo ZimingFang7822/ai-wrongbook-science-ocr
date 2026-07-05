@@ -24,8 +24,13 @@ class FakeOCRAdapter(OCRAdapter):
     def recognize(self, image_path, context: dict | None = None) -> OCRResult:
         question_type = (context or {}).get("question_type")
         if question_type == "formula":
-            return OCRResult(text=r"\frac{1}{2}", confidence=0.88)
-        return OCRResult(text="plain", confidence=0.9)
+            return OCRResult(text=r"\frac{1}{2}", confidence=0.88, engine="fake-formula")
+        if question_type == "hybrid":
+            element_type = (context or {}).get("element_type")
+            if element_type == "answer":
+                return OCRResult(text="答案：更换面积是11940m^2", confidence=0.92, normalized_text="答案：更换面积是11940m^2", engine="fake-hybrid")
+            return OCRResult(text="设速度为5m/s^2", confidence=0.91, normalized_text="设速度为5m/s^2", engine="fake-hybrid")
+        return OCRResult(text="plain", confidence=0.9, engine="fake-text")
 
 
 class MixedLineOCRAdapter(OCRAdapter):
@@ -34,9 +39,11 @@ class MixedLineOCRAdapter(OCRAdapter):
     def recognize(self, image_path, context: dict | None = None) -> OCRResult:
         with Image.open(image_path) as image:
             width = image.size[0]
+        if (context or {}).get("question_type") == "hybrid":
+            return OCRResult(text="反应前后原子种类 不变", confidence=0.95, normalized_text="反应前后原子种类 不变", engine="fake-hybrid")
         if width <= 120:
-            return OCRResult(text="\u4e0d\u53d8", confidence=0.95)
-        return OCRResult(text="(1)\u8be5\u53cd\u5e94\u524d\u540e\u539f\u5b50\u79cd\u7c7b", confidence=0.97)
+            return OCRResult(text="\u4e0d\u53d8", confidence=0.95, engine="fake-mixed")
+        return OCRResult(text="(1)\u8be5\u53cd\u5e94\u524d\u540e\u539f\u5b50\u79cd\u7c7b", confidence=0.97, engine="fake-mixed")
 
 
 def _blank_page(tmp_path: Path, name: str = "page.png", size: tuple[int, int] = (1000, 1400)) -> Path:
@@ -294,12 +301,13 @@ def test_mixed_text_formula_answer_is_tagged_hybrid(tmp_path: Path):
 
     result = processor.run(image_path, expected_question_nos=[1], subject_hint="math")
 
-    hybrid_answer = next(item for item in result["elements"] if item["ocr_text"] == "\u7b54\uff1a\u66f4\u6362\u9762\u79ef\u662f11940m2")
+    hybrid_answer = next(item for item in result["elements"] if item["subtype"] == "hybrid_answer")
     assert hybrid_answer["type"] == "answer"
     assert hybrid_answer["subtype"] == "hybrid_answer"
-    assert hybrid_answer["content_type"] == "text"
-    assert hybrid_answer["latex"] is None
+    assert hybrid_answer["content_type"] == "mixed_text_formula"
+    assert hybrid_answer["ocr_text"].endswith("11940m^2")
     assert set(hybrid_answer["metadata"]["semantic_tags"]) >= {"answer", "hybrid"}
+    assert "hybrid" in hybrid_answer["metadata"]["engine"]
 
 
 def test_colored_midline_marking_is_not_split_as_inline_answer(tmp_path: Path):
@@ -450,6 +458,50 @@ def test_header_lines_are_gated_by_yolo_header_blocks(tmp_path: Path):
     header_texts = [item["ocr_text"] for item in result["elements"] if item["type"] == "page_header"]
     assert "学校：理科测试" in header_texts
     assert "无关顶部联系线" not in header_texts
+
+
+def test_hybrid_stem_uses_mixed_content_type_for_physics_units(tmp_path: Path):
+    image_path = _blank_page(tmp_path, "physics_hybrid.png")
+    lines = [
+        OCRLine("1. compute speed", 0.98, 100, 160, 360, 200),
+        OCRLine("设速度为5m/s2", 0.94, 120, 220, 340, 260),
+    ]
+    partition = PartitionResult(
+        page_width=1000,
+        page_height=1400,
+        content_bbox=(0, 0, 1000, 1400),
+        student_id_region={"x": 0, "y": 0, "w": 1, "h": 1},
+        question_regions=[{"question_no": 1, "x": 80, "y": 140, "w": 500, "h": 200}],
+        question_partitions=[
+            QuestionPartition(
+                question_no=1,
+                question_region={"question_no": 1, "x": 80, "y": 140, "w": 500, "h": 200},
+                prompt_region={"x": 80, "y": 140, "w": 500, "h": 140},
+                answer_region={"x": 100, "y": 300, "w": 320, "h": 40},
+                diagram_regions=[],
+                debug={},
+            )
+        ],
+        debug={"anchor_count": 1, "column_bands": [[0, 1000]], "missing_question_nos": [], "layout_blocks": []},
+    )
+
+    class FakeDetector:
+        def partition(self, image_path, expected_question_nos=None):
+            return partition
+
+    processor = UnifiedScienceOCRProcessor(
+        partition_detector=FakeDetector(),
+        line_source=FakeLineSource(lines),
+        ocr_adapter=FakeOCRAdapter(),
+        review_confidence=0.75,
+        project_root=tmp_path,
+    )
+
+    result = processor.run(image_path, expected_question_nos=[1], subject_hint="physics")
+
+    hybrid_stem = next(item for item in result["elements"] if item["subtype"] == "hybrid_prompt")
+    assert hybrid_stem["content_type"] == "mixed_text_formula"
+    assert hybrid_stem["ocr_text"].endswith("5m/s^2")
 
 
 def test_structured_ocr_endpoint_returns_standard_json(tmp_path: Path, monkeypatch):
