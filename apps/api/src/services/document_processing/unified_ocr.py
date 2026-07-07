@@ -8,8 +8,11 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from src.services.document_processing.auto_partition import HybridPartitionDetector, OCRLine, PartitionResult
+from src.services.document_processing.image_preprocessor import detect_content_bbox
 from src.services.document_processing.region_cropper import save_crop
 from src.services.ocr.base import OCRAdapter
+from src.services.ocr.paddle_vl_ocr import PaddleOCRVLAdapter
+from src.services.ocr.routing import decide_structured_ocr_route, decide_structured_ocr_route_from_image
 from src.services.ocr.science_postprocess import infer_subject, normalize_science_text
 
 
@@ -139,12 +142,38 @@ class UnifiedScienceOCRProcessor:
         output_dir: str | Path | None = None,
     ) -> dict:
         path = Path(scan_path)
-        result = self.partition_detector.partition(path, expected_question_nos=expected_question_nos)
-        lines = self._filter_lines(self.line_source.extract_lines(path), result.content_bbox)
-        layout_blocks = result.debug.get("layout_blocks", [])
+        image = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+        preliminary_content_bbox = detect_content_bbox(image, padding=18) or (0, 0, image.width, image.height)
+        preliminary_routing = decide_structured_ocr_route_from_image(
+            general_engine=self._general_ocr_engine(),
+            image_path=path,
+        )
         artifacts_root = self._artifacts_root(path, save_artifacts, output_dir)
         if artifacts_root is not None:
             artifacts_root.mkdir(parents=True, exist_ok=True)
+        if preliminary_routing.use_direct_vl_page:
+            return self._run_direct_vl_page(
+                path=path,
+                content_bbox=preliminary_content_bbox,
+                page_width=image.width,
+                page_height=image.height,
+                subject_hint=subject_hint,
+                artifacts_root=artifacts_root,
+                routing=preliminary_routing,
+            )
+
+        preliminary_lines = self._filter_lines(self.line_source.extract_lines(path), preliminary_content_bbox)
+        result = self.partition_detector.partition(path, expected_question_nos=expected_question_nos)
+        lines = self._filter_lines(preliminary_lines, result.content_bbox)
+        layout_blocks = result.debug.get("layout_blocks", [])
+
+        routing = decide_structured_ocr_route(
+            general_engine=self._general_ocr_engine(),
+            lines=lines,
+            content_bbox=result.content_bbox,
+            question_partition_count=len(result.question_partitions),
+            anchor_count=int(result.debug.get("anchor_count", 0)),
+        )
 
         elements = self._build_elements(
             path=path,
@@ -195,6 +224,7 @@ class UnifiedScienceOCRProcessor:
                 "anchor_count": result.debug.get("anchor_count", 0),
                 "column_bands": result.debug.get("column_bands", []),
                 "missing_question_nos": result.debug.get("missing_question_nos", []),
+                "routing": routing.metrics,
             },
         }
 
@@ -207,6 +237,126 @@ class UnifiedScienceOCRProcessor:
             artifacts["json_path"] = str(json_path)
             artifacts["overlay_path"] = str(overlay_path)
             artifacts["patch_dir"] = str(artifacts_root / "patches")
+        payload["artifacts"] = artifacts
+        return payload
+
+    def _general_ocr_engine(self) -> str | None:
+        if self.ocr_adapter is None:
+            return None
+        general_adapter = getattr(self.ocr_adapter, "general", None)
+        if general_adapter is not None:
+            return getattr(general_adapter, "mode", None)
+        return getattr(self.ocr_adapter, "mode", None)
+
+    def _resolve_direct_vl_adapter(self) -> PaddleOCRVLAdapter | None:
+        if self.ocr_adapter is None:
+            return None
+        general_adapter = getattr(self.ocr_adapter, "general", None)
+        if isinstance(general_adapter, PaddleOCRVLAdapter):
+            return general_adapter
+        if isinstance(self.ocr_adapter, PaddleOCRVLAdapter):
+            return self.ocr_adapter
+        return None
+
+    def _run_direct_vl_page(
+        self,
+        path: Path,
+        content_bbox: tuple[int, int, int, int],
+        page_width: int,
+        page_height: int,
+        subject_hint: str,
+        artifacts_root: Path | None,
+        routing,
+    ) -> dict:
+        vl_adapter = self._resolve_direct_vl_adapter()
+        if vl_adapter is None:
+            raise RuntimeError("direct VL page routing was selected, but no VL adapter is available.")
+
+        raw = vl_adapter.predict_page_layout(path)
+        page_data = raw.get("res", raw) if isinstance(raw, dict) else {}
+        parsing_rows = sorted(
+            page_data.get("parsing_res_list", []),
+            key=lambda item: (item.get("block_order", 0), item.get("block_id", 0)),
+        )
+        elements: list[StructuredElement] = []
+        subject = self._normalize_subject(subject_hint)
+        for index, row in enumerate(parsing_rows, start=1):
+            block_content = str(row.get("block_content", "")).strip()
+            bbox = row.get("block_bbox")
+            if not block_content or not isinstance(bbox, list) or len(bbox) != 4:
+                continue
+            x1, y1, x2, y2 = [int(value) for value in bbox]
+            elements.append(StructuredElement(
+                element_id=f"P{index}",
+                page_id=1,
+                type="page_block",
+                subtype=str(row.get("block_label") or "text"),
+                subject_type=subject,
+                content_type="text",
+                bbox=[x1, y1, x2, y2],
+                reading_order=int(row.get("block_order", index)),
+                parent_question_id=None,
+                ocr_text=block_content,
+                latex=None,
+                confidence=0.8,
+                risk_flags=["direct_vl_page"],
+                image_patch=None,
+                need_human_check=False,
+                source="direct_vl_page",
+                metadata={
+                    "block_id": row.get("block_id"),
+                    "group_id": row.get("group_id"),
+                    "polygon": row.get("block_polygon_points"),
+                },
+            ))
+
+        payload = {
+            "document_type": "vl_page_ocr",
+            "scan_path": str(path),
+            "subject_type": subject,
+            "page_count": 1,
+            "pages": [{
+                "page_id": 1,
+                "page_width": page_data.get("width", page_width),
+                "page_height": page_data.get("height", page_height),
+                "content_bbox": list(content_bbox),
+                "column_bands": [],
+                "question_bboxes": [],
+                "elements": [item.to_dict() for item in elements],
+                "element_count": len(elements),
+                "element_type_counts": {"page_block": len(elements)},
+            }],
+            "page_id": 1,
+            "page_width": page_data.get("width", page_width),
+            "page_height": page_data.get("height", page_height),
+            "content_bbox": list(content_bbox),
+            "question_bboxes": [],
+            "elements": [item.to_dict() for item in elements],
+            "element_count": len(elements),
+            "element_type_counts": {"page_block": len(elements)},
+            "layout_debug": {
+                "anchor_count": 0,
+                "column_bands": [],
+                "missing_question_nos": [],
+                "routing": {
+                    **routing.metrics,
+                    "reason": routing.reason,
+                },
+            },
+            "routing_mode": "direct_vl_page",
+        }
+
+        artifacts: dict[str, str] = {}
+        if artifacts_root is not None:
+            json_path = artifacts_root / f"{path.stem}_structured_ocr.json"
+            overlay_path = artifacts_root / f"{path.stem}_structured_ocr_overlay.png"
+            raw_json_path = artifacts_root / f"{path.stem}_vl_raw.json"
+            json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            raw_json_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._save_overlay(path, elements, overlay_path)
+            artifacts["json_path"] = str(json_path)
+            artifacts["overlay_path"] = str(overlay_path)
+            artifacts["raw_vl_json_path"] = str(raw_json_path)
         payload["artifacts"] = artifacts
         return payload
 

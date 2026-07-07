@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from src.services.document_processing.image_preprocessor import detect_content_bbox
+from src.services.ocr.paddle_runtime import build_paddle_runtime_kwargs
 from src.services.document_processing.doclayout import (
     DIAGRAM_BLOCK_LABELS,
     TEXT_BLOCK_LABELS,
@@ -146,9 +147,17 @@ class OCRLineSource(Protocol):
 
 
 class PaddleOCRLineSource:
-    def __init__(self, cache_dir: str | Path | None = None, language: str = "ch") -> None:
+    def __init__(
+        self,
+        cache_dir: str | Path | None = None,
+        language: str = "ch",
+        device: str | None = None,
+        enable_hpi: bool | None = None,
+    ) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.language = language
+        self.device = device
+        self.enable_hpi = enable_hpi
         self._ocr = None
 
     def extract_lines(self, image_path: str | Path) -> list[OCRLine]:
@@ -172,12 +181,14 @@ class PaddleOCRLineSource:
                 "`pip install paddleocr`, then retry auto partition."
             ) from exc
         try:
+            kwargs = build_paddle_runtime_kwargs(self.device, self.enable_hpi)
             self._ocr = PaddleOCR(
                 lang=self.language,
                 enable_mkldnn=False,
                 use_doc_orientation_classify=False,
                 use_doc_unwarping=False,
                 use_textline_orientation=False,
+                **kwargs,
             )
         except TypeError:
             self._ocr = PaddleOCR(lang=self.language)
