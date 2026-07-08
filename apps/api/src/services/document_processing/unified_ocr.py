@@ -12,7 +12,13 @@ from src.services.document_processing.image_preprocessor import detect_content_b
 from src.services.document_processing.region_cropper import save_crop
 from src.services.ocr.base import OCRAdapter
 from src.services.ocr.paddle_vl_ocr import PaddleOCRVLAdapter
-from src.services.ocr.routing import decide_structured_ocr_route, decide_structured_ocr_route_from_image
+from src.services.ocr.routing import (
+    ROUTE_STRUCTURED_OCR,
+    ROUTE_WHOLE_VL,
+    ROUTE_YOLO_BLOCK_VL,
+    decide_structured_ocr_route,
+    decide_structured_ocr_route_from_image,
+)
 from src.services.ocr.science_postprocess import infer_subject, normalize_science_text
 
 
@@ -151,17 +157,8 @@ class UnifiedScienceOCRProcessor:
         artifacts_root = self._artifacts_root(path, save_artifacts, output_dir)
         if artifacts_root is not None:
             artifacts_root.mkdir(parents=True, exist_ok=True)
-        if preliminary_routing.use_direct_vl_page:
-            return self._run_direct_vl_page(
-                path=path,
-                content_bbox=preliminary_content_bbox,
-                page_width=image.width,
-                page_height=image.height,
-                subject_hint=subject_hint,
-                artifacts_root=artifacts_root,
-                routing=preliminary_routing,
-            )
 
+        # ── 行级 OCR + 分区（不再短路预路由，总是走三路决策）──
         preliminary_lines = self._filter_lines(self.line_source.extract_lines(path), preliminary_content_bbox)
         result = self.partition_detector.partition(path, expected_question_nos=expected_question_nos)
         lines = self._filter_lines(preliminary_lines, result.content_bbox)
@@ -173,7 +170,34 @@ class UnifiedScienceOCRProcessor:
             content_bbox=result.content_bbox,
             question_partition_count=len(result.question_partitions),
             anchor_count=int(result.debug.get("anchor_count", 0)),
+            layout_blocks=layout_blocks,
+            preliminary_route_mode=preliminary_routing.route_mode,
         )
+
+        # ── 三路路由：全图VL / YOLO+VL块级 / 结构化OCR ──
+        if routing.route_mode == ROUTE_WHOLE_VL:
+            return self._run_direct_vl_page(
+                path=path,
+                content_bbox=result.content_bbox,
+                page_width=result.page_width,
+                page_height=result.page_height,
+                subject_hint=subject_hint,
+                artifacts_root=artifacts_root,
+                routing=routing,
+            )
+
+        if routing.route_mode == ROUTE_YOLO_BLOCK_VL:
+            return self._run_yolo_block_vl(
+                path=path,
+                result=result,
+                lines=lines,
+                layout_blocks=layout_blocks,
+                subject_hint=subject_hint,
+                artifacts_root=artifacts_root,
+                routing=routing,
+            )
+
+        # ROUTE_STRUCTURED_OCR: 继续走结构化分区路径
 
         elements = self._build_elements(
             path=path,
@@ -274,9 +298,14 @@ class UnifiedScienceOCRProcessor:
 
         raw = vl_adapter.predict_page_layout(path)
         page_data = raw.get("res", raw) if isinstance(raw, dict) else {}
+        # block_order=None 表示该块不属于主文档阅读流（如页码、页脚），
+        # 排序时将它们排到最后；block_id 全程有值，作为次要排序键。
         parsing_rows = sorted(
             page_data.get("parsing_res_list", []),
-            key=lambda item: (item.get("block_order", 0), item.get("block_id", 0)),
+            key=lambda item: (
+                item.get("block_order") if item.get("block_order") is not None else float("inf"),
+                item.get("block_id") if item.get("block_id") is not None else 0,
+            ),
         )
         elements: list[StructuredElement] = []
         subject = self._normalize_subject(subject_hint)
@@ -294,7 +323,8 @@ class UnifiedScienceOCRProcessor:
                 subject_type=subject,
                 content_type="text",
                 bbox=[x1, y1, x2, y2],
-                reading_order=int(row.get("block_order", index)),
+                # block_order=None 的辅助块（页码/页脚）用 index 作为 reading_order
+                reading_order=int(row["block_order"]) if row.get("block_order") is not None else index,
                 parent_question_id=None,
                 ocr_text=block_content,
                 latex=None,
@@ -357,6 +387,157 @@ class UnifiedScienceOCRProcessor:
             artifacts["json_path"] = str(json_path)
             artifacts["overlay_path"] = str(overlay_path)
             artifacts["raw_vl_json_path"] = str(raw_json_path)
+        payload["artifacts"] = artifacts
+        return payload
+
+    def _run_yolo_block_vl(
+        self,
+        path: Path,
+        result: PartitionResult,
+        lines: list[OCRLine],
+        layout_blocks: list[dict],
+        subject_hint: str,
+        artifacts_root: Path | None,
+        routing,
+    ) -> dict:
+        """YOLO 分区 + 块级 VL 识别路径。
+
+        对每个 YOLO 布局块裁剪后跑 VL 识别，图表块保存为图片，
+        文本块用行级OCR分类为印刷体/手写体。
+        """
+        from src.services.document_processing.doclayout import DIAGRAM_BLOCK_LABELS
+
+        vl_adapter = self._resolve_direct_vl_adapter()
+        if vl_adapter is None:
+            raise RuntimeError("yolo_block_vl routing was selected, but no VL adapter is available.")
+
+        subject = self._normalize_subject(subject_hint)
+        elements: list[StructuredElement] = []
+
+        for index, block in enumerate(layout_blocks, start=1):
+            label = str(block.get("label", "text"))
+            bbox = block["bbox"]
+            x1, y1, x2, y2 = [int(v) for v in bbox]
+
+            # 图表块 → 保存裁剪图片
+            if label in DIAGRAM_BLOCK_LABELS or label.startswith("figure") or label.startswith("table"):
+                region = self._bbox_to_region(bbox)
+                image_patch = self._save_patch(path, region, artifacts_root, prefix=f"figure_{index}")
+                elements.append(StructuredElement(
+                    element_id=f"P{index}",
+                    page_id=1,
+                    type="figure" if not label.startswith("table") else "table",
+                    subtype=f"layout_{label}",
+                    subject_type=subject,
+                    content_type="image",
+                    bbox=[x1, y1, x2, y2],
+                    reading_order=index,
+                    parent_question_id=None,
+                    ocr_text="",
+                    latex=None,
+                    confidence=round(float(block.get("score", 0.7)), 4),
+                    risk_flags=["yolo_block_vl"],
+                    image_patch=image_patch,
+                    need_human_check=True,
+                    source="yolo_block_vl",
+                    metadata={"layout_label": label},
+                ))
+                continue
+
+            # 文本块 → 裁剪 + VL 识别
+            region = self._bbox_to_region(bbox)
+            image_patch = self._save_patch(path, region, artifacts_root, prefix=f"blk_{index}")
+
+            # 用 VL 识别裁剪块
+            ocr_text = ""
+            try:
+                if image_patch is not None:
+                    vl_result = vl_adapter.recognize(image_patch, {"question_type": "text"})
+                    ocr_text = vl_result.resolved_text()
+            except RuntimeError:
+                ocr_text = ""
+
+            # 用行级OCR分类
+            from src.services.ocr.routing import classify_line
+            overlapping = [
+                line for line in lines
+                if self._intersection_ratio([line.x1, line.y1, line.x2, line.y2], bbox) >= 0.3
+            ]
+            hw_count = sum(1 for line in overlapping if classify_line(line) == "answer")
+            classification = "answer" if hw_count > len(overlapping) / 2 else "prompt"
+
+            elements.append(StructuredElement(
+                element_id=f"P{index}",
+                page_id=1,
+                type="page_block",
+                subtype=label,
+                subject_type=subject,
+                content_type="text",
+                bbox=[x1, y1, x2, y2],
+                reading_order=index,
+                parent_question_id=None,
+                ocr_text=ocr_text,
+                latex=None,
+                confidence=round(float(block.get("score", 0.7)), 4),
+                risk_flags=["yolo_block_vl"],
+                image_patch=image_patch,
+                need_human_check=False,
+                source="yolo_block_vl",
+                metadata={
+                    "layout_label": label,
+                    "classification": classification,
+                    "line_count": len(overlapping),
+                    "handwriting_count": hw_count,
+                },
+            ))
+
+        ordered = self._assign_reading_order(elements)
+        page_payload = {
+            "page_id": 1,
+            "page_width": result.page_width,
+            "page_height": result.page_height,
+            "content_bbox": list(result.content_bbox),
+            "column_bands": [],
+            "question_bboxes": [],
+            "elements": [item.to_dict() for item in ordered],
+            "element_count": len(ordered),
+            "element_type_counts": dict(Counter(item.type for item in ordered)),
+        }
+        payload = {
+            "document_type": "yolo_block_vl_ocr",
+            "scan_path": str(path),
+            "subject_type": subject,
+            "page_count": 1,
+            "pages": [page_payload],
+            "page_id": 1,
+            "page_width": result.page_width,
+            "page_height": result.page_height,
+            "content_bbox": list(result.content_bbox),
+            "question_bboxes": [],
+            "elements": page_payload["elements"],
+            "element_count": page_payload["element_count"],
+            "element_type_counts": page_payload["element_type_counts"],
+            "layout_debug": {
+                "anchor_count": result.debug.get("anchor_count", 0),
+                "column_bands": [],
+                "missing_question_nos": [],
+                "routing": {
+                    **routing.metrics,
+                    "reason": routing.reason,
+                },
+            },
+            "routing_mode": "yolo_block_vl",
+        }
+
+        artifacts: dict[str, str] = {}
+        if artifacts_root is not None:
+            json_path = artifacts_root / f"{path.stem}_structured_ocr.json"
+            overlay_path = artifacts_root / f"{path.stem}_structured_ocr_overlay.png"
+            json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._save_overlay(path, ordered, overlay_path)
+            artifacts["json_path"] = str(json_path)
+            artifacts["overlay_path"] = str(overlay_path)
+            artifacts["patch_dir"] = str(artifacts_root / "patches")
         payload["artifacts"] = artifacts
         return payload
 

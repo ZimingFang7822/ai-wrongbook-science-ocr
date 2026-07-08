@@ -1,17 +1,24 @@
 from PIL import Image, ImageDraw
 
 from src.services.document_processing.auto_partition import OCRLine
-from src.services.ocr.routing import decide_structured_ocr_route, decide_structured_ocr_route_from_image
+from src.services.ocr.routing import (
+    ROUTE_STRUCTURED_OCR,
+    ROUTE_WHOLE_VL,
+    ROUTE_YOLO_BLOCK_VL,
+    decide_structured_ocr_route,
+    decide_structured_ocr_route_from_image,
+)
 
 
 def _dense_note_lines(count: int = 120) -> list[OCRLine]:
+    """Simulate dense handwritten note lines with low OCR confidence."""
     lines = []
     for idx in range(count):
         x1 = 40 + (idx % 6) * 160
         y1 = 20 + idx * 12
         lines.append(OCRLine(
             text=f"line-{idx}",
-            score=0.95,
+            score=0.72,
             x1=x1,
             y1=y1,
             x2=x1 + 120,
@@ -37,6 +44,7 @@ def _exam_lines(count: int = 37) -> list[OCRLine]:
 
 
 def test_dense_small_blocks_route_to_direct_vl():
+    """Dense handwritten notes with low confidence → whole_vl route."""
     decision = decide_structured_ocr_route(
         general_engine="paddleocr_vl",
         lines=_dense_note_lines(),
@@ -45,11 +53,11 @@ def test_dense_small_blocks_route_to_direct_vl():
         anchor_count=2,
     )
 
-    assert decision.use_direct_vl_page is True
-    assert decision.reason == "dense_small_blocks_direct_vl"
+    assert decision.route_mode == ROUTE_WHOLE_VL
 
 
 def test_exam_style_page_keeps_structured_ocr():
+    """Pure printed exam with high confidence → structured_ocr route."""
     decision = decide_structured_ocr_route(
         general_engine="paddleocr_vl",
         lines=_exam_lines(),
@@ -58,7 +66,7 @@ def test_exam_style_page_keeps_structured_ocr():
         anchor_count=4,
     )
 
-    assert decision.use_direct_vl_page is False
+    assert decision.route_mode == ROUTE_STRUCTURED_OCR
 
 
 def test_non_vl_engine_never_routes_to_direct_vl():
@@ -71,6 +79,7 @@ def test_non_vl_engine_never_routes_to_direct_vl():
     )
 
     assert decision.use_direct_vl_page is False
+    assert decision.route_mode == ROUTE_STRUCTURED_OCR
 
 
 def test_dense_small_component_image_routes_to_direct_vl(tmp_path):
