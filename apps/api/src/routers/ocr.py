@@ -20,7 +20,9 @@ def structured_ocr(payload: StructuredOCRRequest):
 
     settings = get_settings()
     line_source = PaddleOCRLineSource(
-        cache_dir=settings.ocr_model_root or settings.project_root / "data" / "models" / "ocr" / "paddle"
+        cache_dir=settings.ocr_model_root or settings.project_root / "data" / "models" / "ocr" / "paddle",
+        device=settings.ocr_device,
+        enable_hpi=settings.ocr_enable_hpi,
     )
     detector = HybridPartitionDetector(
         ocr_source=line_source,

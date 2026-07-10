@@ -6,6 +6,8 @@ from src.services.ocr.formula_ocr import PaddleFormulaOCRAdapter
 from src.services.ocr.factory import FallbackOCRAdapter, LocalHandwritingOCRAdapter, build_ocr_adapter
 from src.services.ocr.hybrid_ocr import HybridScienceOCRAdapter
 from src.services.ocr.mock_ocr import MockOCRAdapter
+from src.services.ocr.paddle_ocr import PaddleOCRAdapter
+from src.services.ocr.paddle_vl_ocr import PaddleOCRVLAdapter, _extract_vl_texts
 
 
 class FakeAdapter(OCRAdapter):
@@ -57,10 +59,60 @@ def test_local_adapter_routes_hybrid_questions_to_hybrid_ocr():
 
 
 def test_hmer_mode_builds_paddle_formula_adapter():
-    adapter = build_ocr_adapter(Settings(ocr_mode="local", math_ocr_mode="hmer"))
+    adapter = build_ocr_adapter(Settings(ocr_mode="local", math_ocr_mode="hmer", ocr_device="gpu:0"))
 
     assert isinstance(adapter.formula.primary, PaddleFormulaOCRAdapter)
+    assert isinstance(adapter.general, PaddleOCRAdapter)
+    assert adapter.general.device == "gpu:0"
     assert isinstance(adapter.hybrid, HybridScienceOCRAdapter)
+
+
+def test_vl_mode_builds_vl_general_adapter_and_keeps_formula_ocr():
+    adapter = build_ocr_adapter(Settings(ocr_mode="vl", math_ocr_mode="hmer", ocr_device="gpu:0"))
+
+    assert isinstance(adapter.general, PaddleOCRVLAdapter)
+    assert adapter.general.device == "gpu:0"
+    assert isinstance(adapter.formula.primary, PaddleFormulaOCRAdapter)
+
+
+def test_vl_text_extraction_prefers_markdown_texts_over_generic_strings():
+    output = [{
+        "json": {
+            "res": {
+                "input_path": "scan.png",
+                "parsing_res_list": [
+                    {"block_content": "fallback row 1"},
+                    {"block_content": "fallback row 2"},
+                ],
+            },
+        },
+        "markdown": {
+            "markdown_texts": "line 1\n\nline 2",
+            "page_index": 0,
+        },
+    }]
+
+    texts = _extract_vl_texts(output)
+
+    assert texts == ["line 1\n\nline 2"]
+
+
+def test_vl_text_extraction_falls_back_to_block_contents():
+    output = [{
+        "json": {
+            "res": {
+                "parsing_res_list": [
+                    {"block_content": "row 1"},
+                    {"block_content": "row 2"},
+                    {"block_content": "row 1"},
+                ],
+            },
+        },
+    }]
+
+    texts = _extract_vl_texts(output)
+
+    assert texts == ["row 1", "row 2"]
 
 
 def test_fallback_ocr_adapter_uses_secondary_engine_after_primary_failure():

@@ -11,6 +11,7 @@ from src.services.ocr.formula_ocr import (
 from src.services.ocr.hybrid_ocr import HybridScienceOCRAdapter
 from src.services.ocr.mock_ocr import MockOCRAdapter
 from src.services.ocr.paddle_ocr import PaddleOCRAdapter
+from src.services.ocr.paddle_vl_ocr import PaddleOCRVLAdapter
 
 
 FORMULA_QUESTION_TYPES = {"math_formula", "formula", "proof_with_formula"}
@@ -74,16 +75,39 @@ def build_ocr_adapter(settings: Settings) -> OCRAdapter:
     mode = settings.ocr_mode.strip().lower()
     if mode == "mock":
         return MockOCRAdapter()
-    if mode in {"local", "paddleocr"}:
+    if mode in {"local", "paddleocr", "vl", "paddleocr_vl"}:
         formula_root = (
             settings.formula_model_root
             or settings.project_root / "data" / "models" / "ocr" / "formula"
         )
-        primary_formula = _build_formula_adapter(settings.math_ocr_mode, formula_root)
-        fallback_formula = _build_formula_adapter(settings.ocr_formula_fallback_mode, formula_root)
+        primary_formula = _build_formula_adapter(
+            settings.math_ocr_mode,
+            formula_root,
+            device=settings.ocr_device,
+            enable_hpi=settings.ocr_enable_hpi,
+        )
+        fallback_formula = _build_formula_adapter(
+            settings.ocr_formula_fallback_mode,
+            formula_root,
+            device=settings.ocr_device,
+            enable_hpi=settings.ocr_enable_hpi,
+        )
         formula = FallbackOCRAdapter(primary_formula, fallback_formula)
         cache_dir = settings.ocr_model_root or settings.project_root / "data" / "models" / "ocr" / "paddle"
-        general = PaddleOCRAdapter(cache_dir=cache_dir)
+        if mode in {"vl", "paddleocr_vl"}:
+            general = PaddleOCRVLAdapter(
+                cache_dir=cache_dir,
+                device=settings.ocr_device,
+                enable_hpi=settings.ocr_enable_hpi,
+                engine=settings.ocr_vl_engine,
+                model_name=settings.ocr_vl_model_name,
+            )
+        else:
+            general = PaddleOCRAdapter(
+                cache_dir=cache_dir,
+                device=settings.ocr_device,
+                enable_hpi=settings.ocr_enable_hpi,
+            )
         hybrid = HybridScienceOCRAdapter(
             general=general,
             formula=primary_formula,
@@ -94,14 +118,23 @@ def build_ocr_adapter(settings: Settings) -> OCRAdapter:
     raise ValueError(f"unsupported OCR_MODE: {settings.ocr_mode}")
 
 
-def _build_formula_adapter(mode: str, model_root: Path) -> OCRAdapter | None:
+def _build_formula_adapter(
+    mode: str,
+    model_root: Path,
+    device: str | None = None,
+    enable_hpi: bool | None = None,
+) -> OCRAdapter | None:
     normalized = mode.strip().lower()
     if normalized in {"", "none", "off", "disabled"}:
         return None
     if normalized == "texteller":
         return TexTellerOCRAdapter(cache_dir=model_root / "texteller", model_dir=model_root / "texteller")
     if normalized in {"hmer", "mathhandwriting", "paddle_formula", "pp-formulanet"}:
-        return PaddleFormulaOCRAdapter(cache_dir=model_root / "paddle_formula")
+        return PaddleFormulaOCRAdapter(
+            cache_dir=model_root / "paddle_formula",
+            device=device,
+            enable_hpi=enable_hpi,
+        )
     if normalized == "pix2tex":
         return Pix2TexOCRAdapter(cache_dir=model_root / "pix2tex")
     if normalized == "texify":

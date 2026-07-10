@@ -130,7 +130,11 @@ def auto_partition_template(assignment_id: int, payload: AutoPartitionRequest, d
     layout_cache_dir = settings.layout_model_root or settings.project_root / "data" / "models" / "layout" / "doclayout_yolo"
     layout_repo_dir = settings.layout_repo_root or settings.project_root / "DocLayout-YOLO-main"
     detector = HybridPartitionDetector(
-        ocr_source=PaddleOCRLineSource(cache_dir=cache_dir),
+        ocr_source=PaddleOCRLineSource(
+            cache_dir=cache_dir,
+            device=settings.ocr_device,
+            enable_hpi=settings.ocr_enable_hpi,
+        ),
         layout_source=DocLayoutYoloBlockSource(cache_dir=layout_cache_dir, repo_dir=layout_repo_dir),
     )
     try:

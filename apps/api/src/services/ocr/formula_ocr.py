@@ -6,6 +6,7 @@ from pathlib import Path
 from PIL import Image
 
 from src.services.ocr.base import OCRAdapter, OCRResult
+from src.services.ocr.paddle_runtime import build_paddle_runtime_kwargs
 
 
 PIX2TEX_RELEASE = "v0.0.1"
@@ -107,9 +108,13 @@ class PaddleFormulaOCRAdapter(OCRAdapter):
         self,
         cache_dir: str | Path | None = None,
         model_name: str = "PP-FormulaNet_plus-M",
+        device: str | None = None,
+        enable_hpi: bool | None = None,
     ) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.model_name = model_name
+        self.device = device
+        self.enable_hpi = enable_hpi
         self._model = None
 
     def _load(self):
@@ -124,7 +129,11 @@ class PaddleFormulaOCRAdapter(OCRAdapter):
                 "`pip install paddleocr ftfy` before setting MATH_OCR_MODE=hmer."
             ) from exc
         with _quiet_paddle_output():
-            self._model = FormulaRecognition(model_name=self.model_name)
+            kwargs = build_paddle_runtime_kwargs(self.device, self.enable_hpi)
+            try:
+                self._model = FormulaRecognition(model_name=self.model_name, **kwargs)
+            except TypeError:
+                self._model = FormulaRecognition(model_name=self.model_name)
         return self._model
 
     def _prepare_cache_dir(self) -> None:
@@ -152,7 +161,7 @@ class PaddleFormulaOCRAdapter(OCRAdapter):
             normalized_text=text,
             latex=text or None,
             engine=self.mode,
-            metadata={"backend": self.mode, "model_name": self.model_name},
+            metadata={"backend": self.mode, "model_name": self.model_name, "device": self.device or "auto"},
         )
 
 

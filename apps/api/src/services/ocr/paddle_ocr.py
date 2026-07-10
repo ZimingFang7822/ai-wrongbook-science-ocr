@@ -2,15 +2,24 @@ import os
 from pathlib import Path
 
 from src.services.ocr.base import OCRAdapter, OCRResult, OCRToken
+from src.services.ocr.paddle_runtime import build_paddle_runtime_kwargs
 from src.services.ocr.science_postprocess import infer_subject, normalize_science_text
 
 
 class PaddleOCRAdapter(OCRAdapter):
     mode = "paddleocr"
 
-    def __init__(self, language: str = "ch", cache_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        language: str = "ch",
+        cache_dir: str | Path | None = None,
+        device: str | None = None,
+        enable_hpi: bool | None = None,
+    ) -> None:
         self.language = language
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.device = device
+        self.enable_hpi = enable_hpi
         self._ocr = None
 
     def _load(self):
@@ -26,12 +35,14 @@ class PaddleOCRAdapter(OCRAdapter):
             ) from exc
 
         try:
+            kwargs = build_paddle_runtime_kwargs(self.device, self.enable_hpi)
             self._ocr = PaddleOCR(
                 lang=self.language,
                 enable_mkldnn=False,
                 use_doc_orientation_classify=False,
                 use_doc_unwarping=False,
                 use_textline_orientation=False,
+                **kwargs,
             )
         except TypeError:
             self._ocr = PaddleOCR(lang=self.language)
@@ -81,6 +92,7 @@ class PaddleOCRAdapter(OCRAdapter):
             metadata={
                 "backend": self.mode,
                 "segment_count": len(text_scores),
+                "device": self.device or "auto",
             },
         )
 

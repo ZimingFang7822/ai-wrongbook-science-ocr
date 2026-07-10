@@ -8,8 +8,16 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from src.services.document_processing.auto_partition import HybridPartitionDetector, OCRLine, PartitionResult
+from src.services.document_processing.image_preprocessor import detect_content_bbox
 from src.services.document_processing.region_cropper import save_crop
 from src.services.ocr.base import OCRAdapter
+from src.services.ocr.paddle_vl_ocr import PaddleOCRVLAdapter
+from src.services.ocr.routing import (
+    ROUTE_WHOLE_VL,
+    ROUTE_YOLO_BLOCK_VL,
+    decide_structured_ocr_route,
+    decide_structured_ocr_route_from_image,
+)
 from src.services.ocr.science_postprocess import infer_subject, normalize_science_text
 
 
@@ -139,12 +147,55 @@ class UnifiedScienceOCRProcessor:
         output_dir: str | Path | None = None,
     ) -> dict:
         path = Path(scan_path)
-        result = self.partition_detector.partition(path, expected_question_nos=expected_question_nos)
-        lines = self._filter_lines(self.line_source.extract_lines(path), result.content_bbox)
-        layout_blocks = result.debug.get("layout_blocks", [])
+        image = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+        preliminary_content_bbox = detect_content_bbox(image, padding=18) or (0, 0, image.width, image.height)
+        preliminary_routing = decide_structured_ocr_route_from_image(
+            general_engine=self._general_ocr_engine(),
+            image_path=path,
+        )
         artifacts_root = self._artifacts_root(path, save_artifacts, output_dir)
         if artifacts_root is not None:
             artifacts_root.mkdir(parents=True, exist_ok=True)
+
+        # ── 行级 OCR + 分区（不再短路预路由，总是走三路决策）──
+        preliminary_lines = self._filter_lines(self.line_source.extract_lines(path), preliminary_content_bbox)
+        result = self.partition_detector.partition(path, expected_question_nos=expected_question_nos)
+        lines = self._filter_lines(preliminary_lines, result.content_bbox)
+        layout_blocks = result.debug.get("layout_blocks", [])
+
+        routing = decide_structured_ocr_route(
+            general_engine=self._general_ocr_engine(),
+            lines=lines,
+            content_bbox=result.content_bbox,
+            question_partition_count=len(result.question_partitions),
+            anchor_count=int(result.debug.get("anchor_count", 0)),
+            layout_blocks=layout_blocks,
+            preliminary_route_mode=preliminary_routing.route_mode,
+        )
+
+        # ── 三路路由：全图VL / YOLO+VL块级 / 结构化OCR ──
+        if routing.route_mode == ROUTE_WHOLE_VL:
+            return self._run_direct_vl_page(
+                path=path,
+                result=result,
+                layout_blocks=layout_blocks,
+                subject_hint=subject_hint,
+                artifacts_root=artifacts_root,
+                routing=routing,
+            )
+
+        if routing.route_mode == ROUTE_YOLO_BLOCK_VL:
+            return self._run_yolo_block_vl(
+                path=path,
+                result=result,
+                lines=lines,
+                layout_blocks=layout_blocks,
+                subject_hint=subject_hint,
+                artifacts_root=artifacts_root,
+                routing=routing,
+            )
+
+        # ROUTE_STRUCTURED_OCR: 继续走结构化分区路径
 
         elements = self._build_elements(
             path=path,
@@ -195,7 +246,306 @@ class UnifiedScienceOCRProcessor:
                 "anchor_count": result.debug.get("anchor_count", 0),
                 "column_bands": result.debug.get("column_bands", []),
                 "missing_question_nos": result.debug.get("missing_question_nos", []),
+                "routing": routing.metrics,
             },
+        }
+
+        artifacts: dict[str, str] = {}
+        if artifacts_root is not None:
+            json_path = artifacts_root / f"{path.stem}_structured_ocr.json"
+            overlay_path = artifacts_root / f"{path.stem}_structured_ocr_overlay.png"
+            json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._save_overlay(path, ordered, overlay_path)
+            artifacts["json_path"] = str(json_path)
+            artifacts["overlay_path"] = str(overlay_path)
+            artifacts["patch_dir"] = str(artifacts_root / "patches")
+        payload["artifacts"] = artifacts
+        return payload
+
+    def _general_ocr_engine(self) -> str | None:
+        if self.ocr_adapter is None:
+            return None
+        general_adapter = getattr(self.ocr_adapter, "general", None)
+        if general_adapter is not None:
+            return getattr(general_adapter, "mode", None)
+        return getattr(self.ocr_adapter, "mode", None)
+
+    def _resolve_direct_vl_adapter(self) -> PaddleOCRVLAdapter | None:
+        if self.ocr_adapter is None:
+            return None
+        general_adapter = getattr(self.ocr_adapter, "general", None)
+        if isinstance(general_adapter, PaddleOCRVLAdapter):
+            return general_adapter
+        if isinstance(self.ocr_adapter, PaddleOCRVLAdapter):
+            return self.ocr_adapter
+        return None
+
+    def _run_direct_vl_page(
+        self,
+        path: Path,
+        result: PartitionResult,
+        layout_blocks: list[dict],
+        subject_hint: str,
+        artifacts_root: Path | None,
+        routing,
+    ) -> dict:
+        vl_adapter = self._resolve_direct_vl_adapter()
+        if vl_adapter is None:
+            raise RuntimeError("direct VL page routing was selected, but no VL adapter is available.")
+
+        raw = vl_adapter.predict_page_layout(path)
+        page_data = raw.get("res", raw) if isinstance(raw, dict) else {}
+        # block_order=None 表示该块不属于主文档阅读流（如页码、页脚），
+        # 排序时将它们排到最后；block_id 全程有值，作为次要排序键。
+        parsing_rows = sorted(
+            page_data.get("parsing_res_list", []),
+            key=lambda item: (
+                item.get("block_order") if item.get("block_order") is not None else float("inf"),
+                item.get("block_id") if item.get("block_id") is not None else 0,
+            ),
+        )
+        elements: list[StructuredElement] = []
+        subject = self._normalize_subject(subject_hint)
+        image_regions = self._layout_image_regions(layout_blocks)
+        for index, row in enumerate(parsing_rows, start=1):
+            block_content = str(row.get("block_content", "")).strip()
+            bbox = row.get("block_bbox")
+            if not block_content or not isinstance(bbox, list) or len(bbox) != 4:
+                continue
+            # YOLO 已把图表作为图片保留时，不再输出 VL 从图中读取的文字。
+            if self._bbox_overlaps_any(bbox, image_regions):
+                continue
+            x1, y1, x2, y2 = [int(value) for value in bbox]
+            elements.append(StructuredElement(
+                element_id=f"P{index}",
+                page_id=1,
+                type="page_block",
+                subtype=str(row.get("block_label") or "text"),
+                subject_type=subject,
+                content_type="text",
+                bbox=[x1, y1, x2, y2],
+                # block_order=None 的辅助块（页码/页脚）用 index 作为 reading_order
+                reading_order=int(row["block_order"]) if row.get("block_order") is not None else index,
+                parent_question_id=None,
+                ocr_text=block_content,
+                latex=None,
+                confidence=0.8,
+                risk_flags=["direct_vl_page"],
+                image_patch=None,
+                need_human_check=False,
+                source="direct_vl_page",
+                metadata={
+                    "block_id": row.get("block_id"),
+                    "group_id": row.get("group_id"),
+                    "polygon": row.get("block_polygon_points"),
+                },
+            ))
+
+        # 全图 VL 仍以页面块为主；YOLO 图表块额外以图片元素保留，避免图表丢失。
+        elements.extend(
+            self._build_image_region_elements(
+                path=path,
+                regions=image_regions,
+                result=result,
+                lines=[],
+                subject_hint=subject_hint,
+                artifacts_root=artifacts_root,
+                source="direct_vl_yolo_supplement",
+            )
+        )
+        elements = self._assign_reading_order(elements)
+
+        payload = {
+            "document_type": "vl_page_ocr",
+            "scan_path": str(path),
+            "subject_type": subject,
+            "page_count": 1,
+            "pages": [{
+                "page_id": 1,
+                "page_width": page_data.get("width", result.page_width),
+                "page_height": page_data.get("height", result.page_height),
+                "content_bbox": list(result.content_bbox),
+                "column_bands": [],
+                "question_bboxes": [],
+                "elements": [item.to_dict() for item in elements],
+                "element_count": len(elements),
+                "element_type_counts": dict(Counter(item.type for item in elements)),
+            }],
+            "page_id": 1,
+            "page_width": page_data.get("width", result.page_width),
+            "page_height": page_data.get("height", result.page_height),
+            "content_bbox": list(result.content_bbox),
+            "question_bboxes": [],
+            "elements": [item.to_dict() for item in elements],
+            "element_count": len(elements),
+            "element_type_counts": dict(Counter(item.type for item in elements)),
+            "layout_debug": {
+                "anchor_count": 0,
+                "column_bands": [],
+                "missing_question_nos": [],
+                "routing": {
+                    **routing.metrics,
+                    "reason": routing.reason,
+                },
+            },
+            "routing_mode": "direct_vl_page",
+        }
+
+        artifacts: dict[str, str] = {}
+        if artifacts_root is not None:
+            json_path = artifacts_root / f"{path.stem}_structured_ocr.json"
+            overlay_path = artifacts_root / f"{path.stem}_structured_ocr_overlay.png"
+            raw_json_path = artifacts_root / f"{path.stem}_vl_raw.json"
+            json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            raw_json_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._save_overlay(path, elements, overlay_path)
+            artifacts["json_path"] = str(json_path)
+            artifacts["overlay_path"] = str(overlay_path)
+            artifacts["raw_vl_json_path"] = str(raw_json_path)
+        payload["artifacts"] = artifacts
+        return payload
+
+    def _run_yolo_block_vl(
+        self,
+        path: Path,
+        result: PartitionResult,
+        lines: list[OCRLine],
+        layout_blocks: list[dict],
+        subject_hint: str,
+        artifacts_root: Path | None,
+        routing,
+    ) -> dict:
+        """YOLO 分区 + 块级 VL 识别路径。
+
+        对每个 YOLO 布局块裁剪后跑 VL 识别，图表块保存为图片，
+        文本块用行级OCR分类为印刷体/手写体。
+        """
+        vl_adapter = self._resolve_direct_vl_adapter()
+        if vl_adapter is None:
+            raise RuntimeError("yolo_block_vl routing was selected, but no VL adapter is available.")
+
+        subject = self._normalize_subject(subject_hint)
+        elements: list[StructuredElement] = []
+        image_block_bboxes = [
+            block["bbox"] for block in layout_blocks if self._is_image_layout_block(block)
+        ]
+
+        for index, block in enumerate(layout_blocks, start=1):
+            label = str(block.get("label", "text"))
+            bbox = block["bbox"]
+            x1, y1, x2, y2 = [int(v) for v in bbox]
+
+            # 图表块 → 保存裁剪图片
+            if self._is_image_layout_block(block):
+                region = self._bbox_to_region(bbox)
+                image_patch = self._save_patch(path, region, artifacts_root, prefix=f"figure_{index}")
+                elements.append(StructuredElement(
+                    element_id=f"P{index}",
+                    page_id=1,
+                    type="figure" if not label.startswith("table") else "table",
+                    subtype=f"layout_{label}",
+                    subject_type=subject,
+                    content_type="image",
+                    bbox=[x1, y1, x2, y2],
+                    reading_order=index,
+                    parent_question_id=None,
+                    ocr_text="",
+                    latex=None,
+                    confidence=round(float(block.get("score", 0.7)), 4),
+                    risk_flags=["yolo_block_vl"],
+                    image_patch=image_patch,
+                    need_human_check=True,
+                    source="yolo_block_vl",
+                    metadata={"layout_label": label},
+                ))
+                continue
+
+            if any(self._intersection_ratio(bbox, image_bbox) >= 0.25 for image_bbox in image_block_bboxes):
+                continue
+
+            # 文本块 → 裁剪 + VL 识别
+            region = self._bbox_to_region(bbox)
+            image_patch = self._save_patch(path, region, artifacts_root, prefix=f"blk_{index}")
+
+            # 用 VL 识别裁剪块
+            ocr_text = ""
+            try:
+                if image_patch is not None:
+                    vl_result = vl_adapter.recognize(image_patch, {"question_type": "text"})
+                    ocr_text = vl_result.resolved_text()
+            except RuntimeError:
+                ocr_text = ""
+
+            # 用行级OCR分类
+            from src.services.ocr.routing import classify_line
+            overlapping = [
+                line for line in lines
+                if self._intersection_ratio([line.x1, line.y1, line.x2, line.y2], bbox) >= 0.3
+            ]
+            hw_count = sum(1 for line in overlapping if classify_line(line) == "answer")
+            classification = "answer" if hw_count > len(overlapping) / 2 else "prompt"
+
+            elements.append(StructuredElement(
+                element_id=f"P{index}",
+                page_id=1,
+                type="page_block",
+                subtype=label,
+                subject_type=subject,
+                content_type="text",
+                bbox=[x1, y1, x2, y2],
+                reading_order=index,
+                parent_question_id=None,
+                ocr_text=ocr_text,
+                latex=None,
+                confidence=round(float(block.get("score", 0.7)), 4),
+                risk_flags=["yolo_block_vl"],
+                image_patch=image_patch,
+                need_human_check=False,
+                source="yolo_block_vl",
+                metadata={
+                    "layout_label": label,
+                    "classification": classification,
+                    "line_count": len(overlapping),
+                    "handwriting_count": hw_count,
+                },
+            ))
+
+        ordered = self._assign_reading_order(elements)
+        page_payload = {
+            "page_id": 1,
+            "page_width": result.page_width,
+            "page_height": result.page_height,
+            "content_bbox": list(result.content_bbox),
+            "column_bands": [],
+            "question_bboxes": [],
+            "elements": [item.to_dict() for item in ordered],
+            "element_count": len(ordered),
+            "element_type_counts": dict(Counter(item.type for item in ordered)),
+        }
+        payload = {
+            "document_type": "yolo_block_vl_ocr",
+            "scan_path": str(path),
+            "subject_type": subject,
+            "page_count": 1,
+            "pages": [page_payload],
+            "page_id": 1,
+            "page_width": result.page_width,
+            "page_height": result.page_height,
+            "content_bbox": list(result.content_bbox),
+            "question_bboxes": [],
+            "elements": page_payload["elements"],
+            "element_count": page_payload["element_count"],
+            "element_type_counts": page_payload["element_type_counts"],
+            "layout_debug": {
+                "anchor_count": result.debug.get("anchor_count", 0),
+                "column_bands": [],
+                "missing_question_nos": [],
+                "routing": {
+                    **routing.metrics,
+                    "reason": routing.reason,
+                },
+            },
+            "routing_mode": "yolo_block_vl",
         }
 
         artifacts: dict[str, str] = {}
@@ -223,8 +573,13 @@ class UnifiedScienceOCRProcessor:
         used_keys: set[tuple] = set()
         first_question_top = min((item.question_region["y"] for item in result.question_partitions), default=result.page_height)
         column_bands = [tuple(item) for item in result.debug.get("column_bands", [])]
+        image_regions = self._collect_image_regions(result, layout_blocks)
 
-        header_lines = self._header_lines(lines, layout_blocks, first_question_top)
+        header_lines = [
+            line
+            for line in self._header_lines(lines, layout_blocks, first_question_top)
+            if not self._overlaps_any(line, image_regions)
+        ]
         for line in sorted(header_lines, key=self._line_sort_key):
             line_type = "section_title" if SECTION_TITLE_RE.match(line.text.strip()) else "page_header"
             elements.append(
@@ -246,10 +601,6 @@ class UnifiedScienceOCRProcessor:
             question_column_index = self._column_index_for_bbox(self._region_bbox(partition.question_region), column_bands)
             prompt_lines = self._lines_in_region(lines, partition.prompt_region)
             answer_lines = self._lines_in_region(lines, partition.answer_region)
-            non_text_regions = self._filter_yolo_non_text_regions(
-                partition.diagram_regions,
-                layout_blocks,
-            )
             anchor_line = self._find_anchor_line(prompt_lines, partition.question_no)
             if anchor_line is not None:
                 anchor_text, remainder = self._split_question_no_text(anchor_line.text)
@@ -298,7 +649,7 @@ class UnifiedScienceOCRProcessor:
 
             for line in sorted(prompt_lines, key=self._line_sort_key):
                 key = self._line_key(line)
-                if key in used_keys or self._overlaps_any(line, non_text_regions):
+                if key in used_keys or self._overlaps_any(line, image_regions):
                     continue
                 split_elements = self._maybe_split_mixed_answer_line(
                     path=path,
@@ -329,7 +680,7 @@ class UnifiedScienceOCRProcessor:
 
             for line in sorted(answer_lines, key=self._line_sort_key):
                 key = self._line_key(line)
-                if key in used_keys or self._overlaps_any(line, non_text_regions):
+                if key in used_keys or self._overlaps_any(line, image_regions):
                     continue
                 split_elements = self._maybe_split_mixed_answer_line(
                     path=path,
@@ -358,27 +709,18 @@ class UnifiedScienceOCRProcessor:
                 )
                 used_keys.add(key)
 
-            for index, region in enumerate(non_text_regions, start=1):
-                region_type, subtype, risk_flags = self._classify_diagram_region(region, layout_blocks, lines)
-                elements.append(
-                    self._make_region_element(
-                        path=path,
-                        region=region,
-                        element_type=region_type,
-                        subtype=subtype,
-                        parent_question_id=question_id,
-                        subject_hint=subject_hint,
-                        artifacts_root=artifacts_root,
-                        source="layout_block" if subtype.startswith("layout_") else "diagram_region",
-                        base_confidence=self._region_confidence(region, layout_blocks),
-                        risk_flags=risk_flags,
-                        column_index=question_column_index,
-                        metadata={"question_no": partition.question_no, "diagram_index": index},
-                    )
-                )
-                if region_type == "figure" and index > 1:
-                    elements[-1].risk_flags.append("multiple_diagrams_in_question")
-                    elements[-1].need_human_check = True
+        elements.extend(
+            self._build_image_region_elements(
+                path=path,
+                regions=image_regions,
+                result=result,
+                lines=lines,
+                subject_hint=subject_hint,
+                artifacts_root=artifacts_root,
+                source="layout_block",
+                column_bands=column_bands,
+            )
+        )
 
         elements.extend(
             self._build_orphan_elements(
@@ -390,6 +732,7 @@ class UnifiedScienceOCRProcessor:
                 subject_hint=subject_hint,
                 artifacts_root=artifacts_root,
                 column_bands=column_bands,
+                image_regions=image_regions,
             )
         )
         self._post_process_options(elements)
@@ -408,6 +751,119 @@ class UnifiedScienceOCRProcessor:
             return []
         header_lines = self._lines_matching_layout_blocks(top_lines, header_blocks, min_ratio=0.3)
         return header_lines or top_lines
+
+    def _is_image_layout_block(self, block: dict) -> bool:
+        """Return whether a YOLO block must be retained as an image, not OCR text."""
+        label = str(block.get("label", "")).strip().lower()
+        return label.startswith(("figure", "table", "chart"))
+
+    def _layout_image_regions(self, layout_blocks: list[dict]) -> list[dict]:
+        regions: list[dict] = []
+        for block in layout_blocks:
+            if not self._is_image_layout_block(block):
+                continue
+            bbox = block.get("bbox")
+            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                continue
+            region = self._bbox_to_region([int(value) for value in bbox])
+            region["_layout_label"] = str(block.get("label", "figure"))
+            region["_layout_score"] = float(block.get("score", 0.65))
+            regions.append(region)
+        return regions
+
+    def _collect_image_regions(self, result: PartitionResult, layout_blocks: list[dict]) -> list[dict]:
+        """Collect every YOLO figure/table block plus detector-only diagram fallbacks."""
+        regions = self._layout_image_regions(layout_blocks)
+        for partition in result.question_partitions:
+            for region in partition.diagram_regions:
+                best = self._best_layout_block_for_region(region, layout_blocks) if layout_blocks else None
+                if best is not None and not self._is_image_layout_block(best):
+                    continue
+                if any(self._regions_substantially_overlap(region, existing) for existing in regions):
+                    continue
+                fallback = dict(region)
+                fallback["_diagram_fallback"] = True
+                regions.append(fallback)
+        return regions
+
+    def _regions_substantially_overlap(self, first: dict, second: dict) -> bool:
+        first_bbox = self._region_bbox(first)
+        second_bbox = self._region_bbox(second)
+        return max(
+            self._intersection_ratio(first_bbox, second_bbox),
+            self._intersection_ratio(second_bbox, first_bbox),
+        ) >= 0.65
+
+    def _bbox_overlaps_any(self, bbox: list[int], regions: list[dict], min_ratio: float = 0.25) -> bool:
+        return any(self._intersection_ratio(bbox, self._region_bbox(region)) >= min_ratio for region in regions)
+
+    def _question_for_region(self, region: dict, result: PartitionResult):
+        region_bbox = self._region_bbox(region)
+        center = ((region_bbox[0] + region_bbox[2]) // 2, (region_bbox[1] + region_bbox[3]) // 2)
+        candidates: list[tuple[float, object]] = []
+        for partition in result.question_partitions:
+            question_bbox = self._region_bbox(partition.question_region)
+            overlap = self._intersection_ratio(region_bbox, question_bbox)
+            if self._point_in_bbox(center, question_bbox):
+                overlap += 1.0
+            candidates.append((overlap, partition))
+        if not candidates:
+            return None
+        overlap, partition = max(candidates, key=lambda item: item[0])
+        return partition if overlap >= 0.15 else None
+
+    def _build_image_region_elements(
+        self,
+        path: Path,
+        regions: list[dict],
+        result: PartitionResult,
+        lines: list[OCRLine],
+        subject_hint: str,
+        artifacts_root: Path | None,
+        source: str,
+        column_bands: list[tuple[int, int]] | None = None,
+    ) -> list[StructuredElement]:
+        elements: list[StructuredElement] = []
+        per_question_count: Counter[str] = Counter()
+        for index, region in enumerate(regions, start=1):
+            partition = self._question_for_region(region, result)
+            question_id = f"Q{partition.question_no}" if partition is not None else None
+            if partition is not None:
+                per_question_count[question_id] += 1
+            label = str(region.get("_layout_label", ""))
+            if label.startswith("table"):
+                region_type, subtype, risk_flags = "table", f"layout_{label}", ["non_text_region_requires_table_parser"]
+            elif label.startswith("chart"):
+                region_type, subtype, risk_flags = "chart", f"layout_{label}", ["non_text_region_requires_chart_parser"]
+            else:
+                region_type, subtype, risk_flags = self._classify_diagram_region(region, [], lines)
+                if label:
+                    subtype = f"layout_{label}"
+            metadata = {"diagram_index": index}
+            if label:
+                metadata["layout_label"] = label
+            if partition is not None:
+                metadata["question_no"] = partition.question_no
+            element = self._make_region_element(
+                path=path,
+                region=region,
+                element_type=region_type,
+                subtype=subtype,
+                parent_question_id=question_id,
+                subject_hint=subject_hint,
+                artifacts_root=artifacts_root,
+                source=source if label else "diagram_region",
+                base_confidence=float(region.get("_layout_score", self._region_confidence(region, []))),
+                risk_flags=risk_flags,
+                column_index=self._column_index_for_bbox(self._region_bbox(region), column_bands or []),
+                metadata=metadata,
+            )
+            elements.append(element)
+        for item in elements:
+            if item.parent_question_id and per_question_count[item.parent_question_id] > 1 and item.type == "figure":
+                item.risk_flags.append("multiple_diagrams_in_question")
+                item.need_human_check = True
+        return elements
 
     def _filter_yolo_non_text_regions(
         self,
@@ -466,6 +922,7 @@ class UnifiedScienceOCRProcessor:
         subject_hint: str,
         artifacts_root: Path | None,
         column_bands: list[tuple[int, int]],
+        image_regions: list[dict],
     ) -> list[StructuredElement]:
         elements: list[StructuredElement] = []
         question_boxes = [self._region_bbox(item.question_region) for item in result.question_partitions]
@@ -475,6 +932,8 @@ class UnifiedScienceOCRProcessor:
             if key in used_keys:
                 continue
             bbox = [line.x1, line.y1, line.x2, line.y2]
+            if self._bbox_overlaps_any(bbox, image_regions):
+                continue
             if any(self._intersection_ratio(bbox, question_bbox) >= 0.45 for question_bbox in question_boxes):
                 continue
             element_type = self._classify_orphan_line_type(line.text, bbox, result.page_width)
@@ -493,6 +952,8 @@ class UnifiedScienceOCRProcessor:
             used_keys.add(key)
 
         for block in layout_blocks:
+            if self._is_image_layout_block(block):
+                continue
             region = self._bbox_to_region(block["bbox"])
             bbox = self._region_bbox(region)
             if any(self._intersection_ratio(bbox, question_bbox) >= 0.45 for question_bbox in question_boxes):

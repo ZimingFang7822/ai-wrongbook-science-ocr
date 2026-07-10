@@ -25,6 +25,7 @@ data/models/ocr/formula/*
 data/models/layout/*
 Ultralytics/
 DocLayout-YOLO-main/
+TAMER/
 !data/demo/generated/.gitkeep
 !data/demo/exports/.gitkeep
 !data/demo/scans/.gitkeep
