@@ -12,6 +12,7 @@
 坐标系转换：图像用左上角原点，PDF 用左下角原点，需要 Y 翻转。
 """
 
+import argparse
 import io
 import json
 import os
@@ -20,9 +21,6 @@ import sys
 from typing import Optional
 
 # 确保输出用 UTF-8
-sys.stdout.reconfigure(encoding="utf-8")
-sys.stderr.reconfigure(encoding="utf-8")
-
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -34,6 +32,9 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.lib.utils import ImageReader
 from PIL import Image as PILImage
+
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
 
 # ══════════════════════════════════════════════════════════════
 #  字体设置
@@ -205,7 +206,13 @@ def render_latex_to_png(latex_str: str, fontsize: int = 20, dpi: int = 200) -> O
 #  PDF 生成（canvas 精确定位模式）
 # ══════════════════════════════════════════════════════════════
 
-def build_pdf(json_path: str, output_pdf: str):
+def build_pdf(
+    json_path: str,
+    output_pdf: str,
+    *,
+    use_patches: bool = False,
+    use_image_patches: bool = False,
+):
     """读取 JSON，按原始空间布局生成 PDF。"""
     with open(json_path, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -213,7 +220,7 @@ def build_pdf(json_path: str, output_pdf: str):
     page = data["pages"][0]
     page_w = page["page_width"]    # 2344
     page_h = page["page_height"]   # 1658
-    elements = page["elements"]
+    elements = _prepare_semantic_elements(page["elements"])
 
     print(f"[INFO] Page: {page_w} x {page_h}, Elements: {len(elements)}")
 
@@ -247,7 +254,18 @@ def build_pdf(json_path: str, output_pdf: str):
 
         ct = e["content_type"]
         ocr_text = e.get("ocr_text", "")
+        if not _is_renderable_ocr_text(ocr_text):
+            ocr_text = ""
         latex = e.get("latex")
+
+        # Patch mode is available for visual debugging. Semantic reconstruction
+        # uses OCR text/LaTeX for text elements and only keeps figure-like
+        # elements as images.
+        image_patch = e.get("image_patch")
+        should_draw_patch = use_patches or (use_image_patches and ct == "image")
+        if should_draw_patch and image_patch and os.path.isfile(image_patch):
+            c.drawImage(image_patch, x1, pdf_y, width=w, height=h, mask="auto")
+            continue
 
         if ct == "text":
             # ── 纯文本：直接在 canvas 上绘制 ──
@@ -255,13 +273,12 @@ def build_pdf(json_path: str, output_pdf: str):
                 text_count += 1
                 # 字号根据 bbox 高度估算（大约 70%）
                 font_size = max(8, min(h * 0.65, 36))
-                c.setFont(RL_FONT_NAME, font_size)
                 c.setFillColor(colors.HexColor("#1a1a1a"))
 
                 # 在 bbox 左下角绘制文本
                 # drawString 的 y 是基线位置，需要上移大约 font_size * 0.2
                 text_y = pdf_y + h * 0.15
-                c.drawString(x1, text_y, ocr_text)
+                _draw_fitted_text(c, ocr_text, x1, text_y, w, font_size)
 
         elif ct == "latex":
             # ── 纯公式：渲染为图片后放置在 bbox 位置 ──
@@ -288,9 +305,8 @@ def build_pdf(json_path: str, output_pdf: str):
             # 先画文本
             if ocr_text and ocr_text.strip():
                 font_size = max(8, min(h * 0.5, 24))
-                c.setFont(RL_FONT_NAME, font_size)
                 c.setFillColor(colors.HexColor("#1a1a1a"))
-                c.drawString(x1, pdf_y + h * 0.5, ocr_text)
+                _draw_fitted_text(c, ocr_text, x1, pdf_y + h * 0.5, w, font_size)
 
             # 再画公式（放在 bbox 右半部分或下方）
             if latex:
@@ -318,6 +334,65 @@ def build_pdf(json_path: str, output_pdf: str):
 
     print(f"\n[OK] PDF generated: {output_pdf}")
     print(f"     Text: {text_count}, LaTeX: {latex_count}, Mixed: {mixed_count}, Failed: {fail_count}")
+
+
+def _draw_fitted_text(
+    c: canvas.Canvas,
+    text: str,
+    x: float,
+    y: float,
+    available_width: float,
+    font_size: float,
+) -> None:
+    """Draw one OCR line at the largest font size that fits its source bbox."""
+    size = float(font_size)
+    while size > 6 and pdfmetrics.stringWidth(text, RL_FONT_NAME, size) > available_width:
+        size -= 0.5
+    c.setFont(RL_FONT_NAME, max(6, size))
+    c.drawString(x, y, text)
+
+
+def _is_renderable_ocr_text(text: str) -> bool:
+    """Exclude known OCR-adapter diagnostics that are not document content."""
+    lowered = text.lower()
+    return not any(token in lowered for token in (
+        "structured_ocr_reocr",
+        "header_image",
+        "footer_image",
+        "<div",
+        "<img ",
+    ))
+
+
+def _prepare_semantic_elements(elements: list[dict]) -> list[dict]:
+    """Merge shared anchor bboxes and remove duplicate mixed-line OCR output."""
+    prepared = [dict(item) for item in elements]
+    by_bbox: dict[tuple[int, int, int, int], list[dict]] = {}
+    for item in prepared:
+        by_bbox.setdefault(tuple(item["bbox"]), []).append(item)
+
+    skipped_ids: set[str] = set()
+    for group in by_bbox.values():
+        question_no = next((item for item in group if item.get("type") == "question_no"), None)
+        inline_stem = next(
+            (
+                item for item in group
+                if item.get("type") == "stem" and item.get("subtype") == "anchor_inline_stem"
+            ),
+            None,
+        )
+        if question_no is not None and inline_stem is not None:
+            inline_stem["ocr_text"] = f"{question_no.get('ocr_text', '').strip()} {inline_stem.get('ocr_text', '').strip()}".strip()
+            skipped_ids.add(question_no["element_id"])
+        if inline_stem is not None:
+            for item in group:
+                if item.get("type") != "answer":
+                    continue
+                text = item.get("ocr_text", "").strip()
+                if text and re.match(r"^\d+[\.、]", text):
+                    skipped_ids.add(item["element_id"])
+
+    return [item for item in prepared if item["element_id"] not in skipped_ids]
 
 
 def _draw_image_in_bbox(c: canvas.Canvas, png_bytes: bytes,
@@ -363,8 +438,24 @@ def _draw_image_in_bbox(c: canvas.Canvas, png_bytes: bytes,
 # ══════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
-    base = r"d:\py\fzm\ai-wrongbook-demo\ai-wrongbook-demo\ai-wrongbook-demo\data\demo\generated\hybrid_eval\20200729122358531"
-    json_path = os.path.join(base, "20200729122358531_structured_ocr.json")
-    output_pdf = os.path.join(base, "20200729122358531_reconstructed.pdf")
-
-    build_pdf(json_path, output_pdf)
+    parser = argparse.ArgumentParser(description="Rebuild structured OCR JSON as a PDF")
+    parser.add_argument("json_path", help="Path to the structured OCR JSON")
+    parser.add_argument("output_pdf", help="Output PDF path")
+    parser.add_argument(
+        "--use-patches",
+        action="store_true",
+        help="Render all saved element crops at their original bboxes (visual debugging only)",
+    )
+    parser.add_argument(
+        "--use-image-patches",
+        action="store_true",
+        help="Keep only figure/table/chart crops; render text and formulas from OCR results",
+    )
+    args = parser.parse_args()
+    os.makedirs(os.path.dirname(os.path.abspath(args.output_pdf)), exist_ok=True)
+    build_pdf(
+        args.json_path,
+        args.output_pdf,
+        use_patches=args.use_patches,
+        use_image_patches=args.use_image_patches,
+    )

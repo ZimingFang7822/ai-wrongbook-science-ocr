@@ -8,9 +8,7 @@
 import torch  # noqa: F401
 import torchvision  # noqa: F401
 
-import base64
 import json
-import re
 import sys
 import time
 from pathlib import Path
@@ -27,23 +25,15 @@ from src.services.ocr.factory import build_ocr_adapter  # noqa: E402
 from src.services.document_processing.auto_partition import (  # noqa: E402
     HybridPartitionDetector,
     PaddleOCRLineSource,
-    OCRLine,
-    ANSWER_PREFIXES,
-    PROMPT_KEYWORDS,
-    OPTION_PATTERNS,
 )
 from src.services.document_processing.doclayout import (  # noqa: E402
-    DIAGRAM_BLOCK_LABELS,
     DocLayoutYoloBlockSource,
-    LayoutBlock,
 )
-from src.services.document_processing.image_preprocessor import detect_content_bbox  # noqa: E402
+from src.services.document_processing.unified_ocr import UnifiedScienceOCRProcessor  # noqa: E402
 from src.services.ocr.routing import (  # noqa: E402
     ROUTE_STRUCTURED_OCR,
     ROUTE_WHOLE_VL,
     ROUTE_YOLO_BLOCK_VL,
-    classify_line,
-    estimate_handwriting_ratio,
     decide_structured_ocr_route,
     decide_structured_ocr_route_from_image,
 )
@@ -185,11 +175,20 @@ def main():
         print(f"  {len(elements)} elements ({time.perf_counter() - t_yolo:.1f}s)")
         routing_mode = "yolo_block_vl"
     else:
-        print("  → Structured OCR mode (not implemented for HTML rebuild)")
-        print("  Falling back to YOLO block VL for HTML rendering")
-        blocks = detect_layout_blocks(image_path)
-        elements = process_yolo_block_vl(blocks, image, predictor, crops_dir, ocr_lines)
-        routing_mode = "structured_ocr_fallback"
+        print("  → Structured OCR mode via UnifiedScienceOCRProcessor")
+        payload = UnifiedScienceOCRProcessor(
+            partition_detector=detector,
+            line_source=line_source,
+            ocr_adapter=adapter,
+            project_root=ROOT,
+        ).run(
+            scan_path=image_path,
+            subject_hint="unknown",
+            save_artifacts=True,
+            output_dir=output_dir,
+        )
+        elements = payload["elements"]
+        routing_mode = payload.get("routing_mode", ROUTE_STRUCTURED_OCR)
 
     # 统计
     answer_count = sum(1 for e in elements if e.get("metadata", {}).get("classification") == "answer")
