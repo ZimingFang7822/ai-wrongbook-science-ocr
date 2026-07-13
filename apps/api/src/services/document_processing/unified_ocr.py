@@ -13,9 +13,9 @@ from src.services.document_processing.region_cropper import save_crop
 from src.services.ocr.base import OCRAdapter
 from src.services.ocr.paddle_vl_ocr import PaddleOCRVLAdapter
 from src.services.ocr.routing import (
-    ROUTE_STRUCTURED_OCR,
     ROUTE_WHOLE_VL,
     ROUTE_YOLO_BLOCK_VL,
+    classify_line,
     decide_structured_ocr_route,
     decide_structured_ocr_route_from_image,
 )
@@ -181,6 +181,7 @@ class UnifiedScienceOCRProcessor:
                 content_bbox=result.content_bbox,
                 page_width=result.page_width,
                 page_height=result.page_height,
+                lines=lines,
                 subject_hint=subject_hint,
                 artifacts_root=artifacts_root,
                 routing=routing,
@@ -282,12 +283,17 @@ class UnifiedScienceOCRProcessor:
             return self.ocr_adapter
         return None
 
+    def _is_direct_vl_image_label(self, label: str) -> bool:
+        normalized = label.strip().lower().replace("_", " ")
+        return any(token in normalized for token in ("image", "figure", "chart", "table"))
+
     def _run_direct_vl_page(
         self,
         path: Path,
         content_bbox: tuple[int, int, int, int],
         page_width: int,
         page_height: int,
+        lines: list[OCRLine],
         subject_hint: str,
         artifacts_root: Path | None,
         routing,
@@ -307,38 +313,135 @@ class UnifiedScienceOCRProcessor:
                 item.get("block_id") if item.get("block_id") is not None else 0,
             ),
         )
+        # ── 预先收集手写行（PaddleOCR 行级检测中 classify_line == "answer"）──
+        handwriting_lines = [
+            line for line in lines if classify_line(line) == "answer"
+        ]
+
         elements: list[StructuredElement] = []
         subject = self._normalize_subject(subject_hint)
+        # 记录已被手写行覆盖的 VL 块索引，避免重复追加独立手写元素
+        covered_line_indices: set[int] = set()
+
         for index, row in enumerate(parsing_rows, start=1):
             block_content = str(row.get("block_content", "")).strip()
             bbox = row.get("block_bbox")
-            if not block_content or not isinstance(bbox, list) or len(bbox) != 4:
+            if not isinstance(bbox, list) or len(bbox) != 4:
                 continue
             x1, y1, x2, y2 = [int(value) for value in bbox]
-            elements.append(StructuredElement(
-                element_id=f"P{index}",
-                page_id=1,
-                type="page_block",
-                subtype=str(row.get("block_label") or "text"),
-                subject_type=subject,
-                content_type="text",
-                bbox=[x1, y1, x2, y2],
-                # block_order=None 的辅助块（页码/页脚）用 index 作为 reading_order
-                reading_order=int(row["block_order"]) if row.get("block_order") is not None else index,
+            label = str(row.get("block_label") or "text")
+            if self._is_direct_vl_image_label(label):
+                element_type = "table" if "table" in label.lower() else "figure"
+                elements.append(StructuredElement(
+                    element_id=f"P{index}",
+                    page_id=1,
+                    type=element_type,
+                    subtype=f"direct_vl_{label}",
+                    subject_type=subject,
+                    content_type="image",
+                    bbox=[x1, y1, x2, y2],
+                    reading_order=int(row["block_order"]) if row.get("block_order") is not None else index,
+                    parent_question_id=None,
+                    ocr_text="",
+                    latex=None,
+                    confidence=0.8,
+                    risk_flags=["direct_vl_page_image"],
+                    image_patch=self._save_patch(path, self._bbox_to_region([x1, y1, x2, y2]), artifacts_root, prefix=element_type),
+                    need_human_check=False,
+                    source="direct_vl_page",
+                    metadata={
+                        "block_id": row.get("block_id"),
+                        "group_id": row.get("group_id"),
+                        "polygon": row.get("block_polygon_points"),
+                        "layout_label": label,
+                    },
+                ))
+                continue
+            if not block_content:
+                continue
+
+            # 检查该 VL 块是否包含手写行
+            vl_bbox = [x1, y1, x2, y2]
+            matched_hw_lines: list[OCRLine] = []
+            for li, hw_line in enumerate(handwriting_lines):
+                ratio = self._intersection_ratio(
+                    [hw_line.x1, hw_line.y1, hw_line.x2, hw_line.y2],
+                    vl_bbox,
+                )
+                if ratio >= 0.3:
+                    matched_hw_lines.append(hw_line)
+                    covered_line_indices.add(li)
+
+            if matched_hw_lines:
+                # VL 块包含手写 → 转为 answer 类型，保留 VL 的 bbox 和 OCR 文本
+                elements.append(StructuredElement(
+                    element_id=f"P{index}",
+                    page_id=1,
+                    type="answer",
+                    subtype="handwritten_block",
+                    subject_type=subject,
+                    content_type="text",
+                    bbox=vl_bbox,
+                    reading_order=int(row["block_order"]) if row.get("block_order") is not None else index,
+                    parent_question_id=None,
+                    ocr_text=block_content,
+                    latex=None,
+                    confidence=0.8,
+                    risk_flags=["direct_vl_handwriting_block"],
+                    image_patch=None,
+                    need_human_check=False,
+                    source="direct_vl_page",
+                    metadata={
+                        "block_id": row.get("block_id"),
+                        "group_id": row.get("group_id"),
+                        "polygon": row.get("block_polygon_points"),
+                        "handwriting_line_count": len(matched_hw_lines),
+                    },
+                ))
+            else:
+                elements.append(StructuredElement(
+                    element_id=f"P{index}",
+                    page_id=1,
+                    type="page_block",
+                    subtype=label,
+                    subject_type=subject,
+                    content_type="text",
+                    bbox=vl_bbox,
+                    # block_order=None 的辅助块（页码/页脚）用 index 作为 reading_order
+                    reading_order=int(row["block_order"]) if row.get("block_order") is not None else index,
+                    parent_question_id=None,
+                    ocr_text=block_content,
+                    latex=None,
+                    confidence=0.8,
+                    risk_flags=["direct_vl_page"],
+                    image_patch=None,
+                    need_human_check=False,
+                    source="direct_vl_page",
+                    metadata={
+                        "block_id": row.get("block_id"),
+                        "group_id": row.get("group_id"),
+                        "polygon": row.get("block_polygon_points"),
+                    },
+                ))
+
+        # 未被任何 VL 块覆盖的手写行，仍然单独创建 answer 元素
+        for li, hw_line in enumerate(handwriting_lines):
+            if li in covered_line_indices:
+                continue
+            annotation = self._make_text_element(
+                path=path,
+                line=hw_line,
+                element_type="answer",
+                subtype="handwritten_line",
                 parent_question_id=None,
-                ocr_text=block_content,
-                latex=None,
-                confidence=0.8,
-                risk_flags=["direct_vl_page"],
-                image_patch=None,
-                need_human_check=False,
-                source="direct_vl_page",
-                metadata={
-                    "block_id": row.get("block_id"),
-                    "group_id": row.get("group_id"),
-                    "polygon": row.get("block_polygon_points"),
-                },
-            ))
+                subject_hint=subject_hint,
+                artifacts_root=artifacts_root,
+                extra_risk_flags=["direct_vl_handwriting_annotation"],
+                metadata=self._append_semantic_tags(None, "answer", "handwriting"),
+            )
+            annotation.element_id = f"P{len(elements) + 1}"
+            annotation.reading_order = len(elements) + 1
+            elements.append(annotation)
 
         payload = {
             "document_type": "vl_page_ocr",
@@ -354,7 +457,7 @@ class UnifiedScienceOCRProcessor:
                 "question_bboxes": [],
                 "elements": [item.to_dict() for item in elements],
                 "element_count": len(elements),
-                "element_type_counts": {"page_block": len(elements)},
+                "element_type_counts": dict(Counter(item.type for item in elements)),
             }],
             "page_id": 1,
             "page_width": page_data.get("width", page_width),
@@ -363,7 +466,7 @@ class UnifiedScienceOCRProcessor:
             "question_bboxes": [],
             "elements": [item.to_dict() for item in elements],
             "element_count": len(elements),
-            "element_type_counts": {"page_block": len(elements)},
+            "element_type_counts": dict(Counter(item.type for item in elements)),
             "layout_debug": {
                 "anchor_count": 0,
                 "column_bands": [],
@@ -416,11 +519,14 @@ class UnifiedScienceOCRProcessor:
 
         for index, block in enumerate(layout_blocks, start=1):
             label = str(block.get("label", "text"))
+            original_layout_label = label
             bbox = block["bbox"]
             x1, y1, x2, y2 = [int(v) for v in bbox]
 
             # 图表块 → 保存裁剪图片
-            if label in DIAGRAM_BLOCK_LABELS or label.startswith("figure") or label.startswith("table"):
+            if (
+                label in DIAGRAM_BLOCK_LABELS or label.startswith("figure") or label.startswith("table")
+            ) and not self._is_text_like_layout_block(bbox, lines):
                 region = self._bbox_to_region(bbox)
                 image_patch = self._save_patch(path, region, artifacts_root, prefix=f"figure_{index}")
                 elements.append(StructuredElement(
@@ -444,6 +550,16 @@ class UnifiedScienceOCRProcessor:
                 ))
                 continue
 
+            reclassified_figure = (
+                label in DIAGRAM_BLOCK_LABELS or label.startswith("figure") or label.startswith("table")
+            )
+            if reclassified_figure:
+                # The layout detector sometimes calls a dense handwritten
+                # solution a figure.  Keep its original label in metadata for
+                # diagnostics, but send it through text OCR instead of
+                # producing an image that overlaps the same writing.
+                label = "plain text"
+
             # 文本块 → 裁剪 + VL 识别
             region = self._bbox_to_region(bbox)
             image_patch = self._save_patch(path, region, artifacts_root, prefix=f"blk_{index}")
@@ -458,7 +574,6 @@ class UnifiedScienceOCRProcessor:
                 ocr_text = ""
 
             # 用行级OCR分类
-            from src.services.ocr.routing import classify_line
             overlapping = [
                 line for line in lines
                 if self._intersection_ratio([line.x1, line.y1, line.x2, line.y2], bbox) >= 0.3
@@ -484,11 +599,37 @@ class UnifiedScienceOCRProcessor:
                 need_human_check=False,
                 source="yolo_block_vl",
                 metadata={
-                    "layout_label": label,
+                    "layout_label": original_layout_label,
+                    "reclassified_from_layout_figure": reclassified_figure,
                     "classification": classification,
                     "line_count": len(overlapping),
                     "handwriting_count": hw_count,
                 },
+            ))
+
+        # A text layout block may contain both the printed question and a
+        # student's writing.  Keep the block OCR for its complete content,
+        # then add concise line-level answer annotations so downstream
+        # consumers can distinguish the student's response from the prompt.
+        # This is deliberately independent of language and subject.
+        existing_answer_keys: set[tuple] = set()
+        for line in sorted(lines, key=self._line_sort_key):
+            if classify_line(line) != "answer":
+                continue
+            key = self._line_key(line)
+            if key in existing_answer_keys:
+                continue
+            existing_answer_keys.add(key)
+            elements.append(self._make_text_element(
+                path=path,
+                line=line,
+                element_type="answer",
+                subtype="handwritten_line",
+                parent_question_id=None,
+                subject_hint=subject_hint,
+                artifacts_root=artifacts_root,
+                extra_risk_flags=["yolo_block_vl_handwriting_annotation"],
+                metadata=self._append_semantic_tags(None, "answer", "handwriting"),
             ))
 
         ordered = self._assign_reading_order(elements)
@@ -751,13 +892,19 @@ class UnifiedScienceOCRProcessor:
             return list(regions)
         filtered: list[dict] = []
         for region in regions:
-            best = self._best_layout_block_for_region(region, layout_blocks)
-            if best is None:
-                continue
-            label = str(best.get("label", ""))
-            if label in TEXT_LAYOUT_LABELS:
-                continue
-            if label.startswith("figure") or label.startswith("table"):
+            region_bbox = self._region_bbox(region)
+            # A text block is often emitted around or on top of an image.  It
+            # must not suppress an overlapping figure/table prediction: that
+            # turns the image into OCR text in the structured result.
+            has_non_text_layout = any(
+                self._intersection_ratio(region_bbox, block["bbox"]) > 0.25
+                and (
+                    str(block.get("label", "")).startswith("figure")
+                    or str(block.get("label", "")).startswith("table")
+                )
+                for block in layout_blocks
+            )
+            if has_non_text_layout:
                 filtered.append(region)
         return filtered
 
@@ -1379,8 +1526,9 @@ class UnifiedScienceOCRProcessor:
             if overlap > 0.25:
                 overlapping.append((overlap, str(block["label"]), float(block.get("score", 0.7))))
         overlapping.sort(reverse=True)
-        if overlapping:
-            _, label, _ = overlapping[0]
+        non_text_overlapping = [item for item in overlapping if item[1].startswith(("figure", "table"))]
+        if non_text_overlapping:
+            _, label, _ = non_text_overlapping[0]
             if label.startswith("table"):
                 return "table", f"layout_{label}", ["non_text_region_requires_table_parser"]
             if label.startswith("figure"):
@@ -1435,6 +1583,29 @@ class UnifiedScienceOCRProcessor:
             if self._intersection_ratio([line.x1, line.y1, line.x2, line.y2], bbox) >= 0.4
         ]
         return bool(overlapping_lines)
+
+    def _is_text_like_layout_block(self, bbox: list[int], lines: list[OCRLine]) -> bool:
+        """Detect handwritten/printed text falsely labelled as a figure.
+
+        Real diagrams can contain a few labels.  A block with several OCR
+        lines covering a meaningful portion of its surface is instead a text
+        or worked-solution region and must not be emitted as an image.
+        """
+        block_area = max(1, (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
+        covered_area = 0
+        text_lines = 0
+        for line in lines:
+            line_bbox = [line.x1, line.y1, line.x2, line.y2]
+            ratio = self._intersection_ratio(line_bbox, bbox)
+            if ratio < 0.55 or not line.text.strip():
+                continue
+            inter_x1 = max(line.x1, bbox[0])
+            inter_y1 = max(line.y1, bbox[1])
+            inter_x2 = min(line.x2, bbox[2])
+            inter_y2 = min(line.y2, bbox[3])
+            covered_area += max(0, inter_x2 - inter_x1) * max(0, inter_y2 - inter_y1)
+            text_lines += 1
+        return text_lines >= 2 and covered_area / block_area >= 0.12
 
     def _region_confidence(self, region: dict, layout_blocks: list[dict]) -> float:
         overlaps = [

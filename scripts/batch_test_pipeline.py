@@ -329,6 +329,20 @@ def collect_images() -> list[Path]:
     return imgs
 
 
+def is_already_done(image_path: Path) -> bool:
+    """检查某张图片是否已经有完整的 HTML 输出（跳过已处理的）。"""
+    if not OUTPUT_ROOT.exists():
+        return False
+    stem = image_path.stem
+    html_name = f"{stem}_reconstructed.html"
+    # 在 batch_test 下搜索任何包含该 stem 的子目录
+    for d in OUTPUT_ROOT.iterdir():
+        if d.is_dir() and stem in d.name:
+            if (d / html_name).exists():
+                return True
+    return False
+
+
 def init_processor():
     """初始化所有组件（只做一次），返回 processor 实例。"""
     settings = Settings(
@@ -448,16 +462,34 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
 
-    images = collect_images()
-    if not images:
+    all_images = collect_images()
+    if not all_images:
         print("[ERROR] No images found in test directory.")
         return
 
-    print(f"[BATCH] Found {len(images)} images in {TEST_DIR}")
+    # 过滤掉已完成的图片
+    images = []
+    skipped = []
+    for img in all_images:
+        if is_already_done(img):
+            skipped.append(img.name)
+        else:
+            images.append(img)
+
+    print(f"[BATCH] Found {len(all_images)} images in {TEST_DIR}")
+    print(f"[BATCH] Already done (skipped): {len(skipped)}")
+    if skipped:
+        for s in skipped:
+            print(f"  [SKIP] {s}")
+    print(f"[BATCH] Pending to process: {len(images)}")
     print("[BATCH] Image list (sequential order):")
     for i, img in enumerate(images, 1):
         print(f"  {i:3d}. {img.name}")
     print()
+
+    if not images:
+        print("[BATCH] All images already processed. Nothing to do.")
+        return
 
     # 初始化处理器（只做一次）
     processor = init_processor()

@@ -325,7 +325,7 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
 
-    image_path = Path(r"data\demo\scans\new\che\11.jpg").resolve()
+    image_path = Path(r"data\demo\scans\test\1wa.jpg").resolve()
     if not image_path.exists():
         print(f"[ERROR] Image not found: {image_path}")
         return
