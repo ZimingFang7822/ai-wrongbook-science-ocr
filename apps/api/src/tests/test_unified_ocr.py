@@ -9,6 +9,7 @@ from src.routers import ocr as ocr_router
 from src.services.document_processing.auto_partition import OCRLine, PartitionResult, QuestionPartition
 from src.services.document_processing.unified_ocr import UnifiedScienceOCRProcessor
 from src.services.ocr.base import OCRAdapter, OCRResult
+from src.services.ocr.paddle_vl_ocr import PaddleOCRVLAdapter
 
 
 class FakeLineSource:
@@ -45,6 +46,20 @@ class MixedLineOCRAdapter(OCRAdapter):
         if width <= 120:
             return OCRResult(text="\u4e0d\u53d8", confidence=0.95, engine="fake-mixed")
         return OCRResult(text="(1)\u8be5\u53cd\u5e94\u524d\u540e\u539f\u5b50\u79cd\u7c7b", confidence=0.97, engine="fake-mixed")
+
+
+class FakeDirectVLAdapter(PaddleOCRVLAdapter):
+    def predict_page_layout(self, image_path):
+        return {
+            "res": {
+                "width": 1000,
+                "height": 1400,
+                "parsing_res_list": [
+                    {"block_label": "text", "block_content": "printed prompt", "block_bbox": [80, 80, 820, 150], "block_id": 1, "block_order": 1},
+                    {"block_label": "image", "block_content": "", "block_bbox": [300, 250, 800, 700], "block_id": 2, "block_order": 2},
+                ],
+            }
+        }
 
 
 def _blank_page(tmp_path: Path, name: str = "page.png", size: tuple[int, int] = (1000, 1400)) -> Path:
@@ -169,6 +184,80 @@ def test_unified_science_ocr_processor_outputs_standard_elements(tmp_path: Path)
     assert option["subtype"].startswith("choice_option_")
     assert "json_path" in result["artifacts"]
     assert "overlay_path" in result["artifacts"]
+
+
+def test_direct_vl_keeps_image_blocks_and_handwritten_annotations(tmp_path: Path):
+    image_path = _blank_page(tmp_path)
+    handwritten = OCRLine("answer", 0.70, 120, 180, 360, 225)
+    processor = UnifiedScienceOCRProcessor(
+        partition_detector=None,
+        line_source=FakeLineSource([handwritten]),
+        ocr_adapter=FakeDirectVLAdapter(),
+        project_root=tmp_path,
+    )
+
+    result = processor._run_direct_vl_page(
+        path=image_path,
+        content_bbox=(0, 0, 1000, 1400),
+        page_width=1000,
+        page_height=1400,
+        lines=[handwritten],
+        subject_hint="math",
+        artifacts_root=tmp_path / "artifacts",
+        routing=type("Routing", (), {"metrics": {}, "reason": "test"})(),
+    )
+
+    image = next(item for item in result["elements"] if item["type"] == "figure")
+    answer = next(item for item in result["elements"] if item["type"] == "answer")
+    assert image["image_patch"]
+    assert image["ocr_text"] == ""
+    assert answer["subtype"] == "handwritten_line"
+    assert result["element_type_counts"] == {"page_block": 1, "figure": 1, "answer": 1}
+
+
+def test_structured_ocr_keeps_figure_when_text_layout_overlaps_it(tmp_path: Path):
+    image_path = _blank_page(tmp_path, "text_over_image.png")
+    lines = [OCRLine("1. prompt", 0.98, 100, 120, 420, 165)]
+    partition = PartitionResult(
+        page_width=1000,
+        page_height=1400,
+        content_bbox=(0, 0, 1000, 1400),
+        student_id_region={"x": 0, "y": 0, "w": 1, "h": 1},
+        question_regions=[{"question_no": 1, "x": 80, "y": 100, "w": 800, "h": 700}],
+        question_partitions=[
+            QuestionPartition(
+                question_no=1,
+                question_region={"question_no": 1, "x": 80, "y": 100, "w": 800, "h": 700},
+                prompt_region={"x": 80, "y": 100, "w": 800, "h": 120},
+                answer_region={"x": 80, "y": 220, "w": 800, "h": 580},
+                diagram_regions=[{"x": 300, "y": 260, "w": 400, "h": 300}],
+                debug={},
+            )
+        ],
+        debug={
+            "anchor_count": 1,
+            "column_bands": [[0, 1000]],
+            "missing_question_nos": [],
+            "layout_blocks": [
+                {"label": "plain text", "score": 0.99, "bbox": [150, 200, 850, 700]},
+                {"label": "figure", "score": 0.60, "bbox": [300, 260, 700, 560]},
+            ],
+        },
+    )
+
+    class FakeDetector:
+        def partition(self, image_path, expected_question_nos=None):
+            return partition
+
+    processor = UnifiedScienceOCRProcessor(
+        partition_detector=FakeDetector(),
+        line_source=FakeLineSource(lines),
+        ocr_adapter=FakeOCRAdapter(),
+        project_root=tmp_path,
+    )
+    result = processor.run(image_path, expected_question_nos=[1], subject_hint="math")
+
+    assert any(item["type"] == "figure" for item in result["elements"])
 
 
 def test_mixed_line_is_split_into_prompt_and_answer(tmp_path: Path):
@@ -407,6 +496,21 @@ def test_yolo_text_formula_region_is_not_emitted_as_figure(tmp_path: Path):
     assert not any(item["type"] == "figure" for item in q2_items)
     formula_answer = next(item for item in q2_items if item["type"] == "answer")
     assert "formula" in formula_answer["metadata"].get("semantic_tags", [])
+
+
+def test_dense_text_in_yolo_figure_block_is_reclassified_as_text(tmp_path: Path):
+    lines = [
+        OCRLine("worked answer one", 0.70, 120, 220, 700, 270),
+        OCRLine("worked answer two", 0.72, 120, 290, 700, 340),
+    ]
+    processor = UnifiedScienceOCRProcessor(
+        partition_detector=None,
+        line_source=FakeLineSource(lines),
+        ocr_adapter=FakeOCRAdapter(),
+        project_root=tmp_path,
+    )
+
+    assert processor._is_text_like_layout_block([100, 200, 800, 400], lines)
 
 
 def test_header_lines_are_gated_by_yolo_header_blocks(tmp_path: Path):

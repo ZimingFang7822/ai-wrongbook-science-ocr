@@ -11,6 +11,7 @@ from src.db.session import Base, get_db
 from src.main import app
 from src.routers import assignments as assignments_router
 from src.services.document_processing.auto_partition import HybridPartitionDetector, OCRLine, PartitionResult
+from src.services.document_processing.doclayout import LayoutBlock
 
 
 class FakeOCRSource:
@@ -90,6 +91,33 @@ def test_hybrid_partition_infers_q1_without_expected_numbers(tmp_path: Path):
 
     assert [region["question_no"] for region in result.question_regions][:2] == [1, 2]
     assert result.debug["anchors"][0]["source"] == "synthetic_prefix_inferred"
+
+
+def test_layout_filter_discards_near_identical_text_figure_duplicate():
+    detector = HybridPartitionDetector(ocr_source=FakeOCRSource([]))
+    blocks = [
+        LayoutBlock("plain text", 0.91, 100, 200, 600, 180),
+        LayoutBlock("figure", 0.21, 100, 200, 600, 180),
+    ]
+
+    filtered = detector._filter_layout_blocks(blocks, (1000, 1400), (0, 0, 1000, 1400))
+
+    assert len(filtered) == 1
+    assert filtered[0].label == "plain text"
+
+
+def test_layout_filter_keeps_sparse_text_on_a_real_figure_as_an_image():
+    detector = HybridPartitionDetector(ocr_source=FakeOCRSource([]))
+    blocks = [
+        LayoutBlock("plain text", 0.91, 100, 200, 600, 400),
+        LayoutBlock("figure", 0.60, 100, 200, 600, 400),
+    ]
+    lines = [OCRLine("x", 0.99, 360, 280, 390, 320)]
+
+    filtered = detector._filter_layout_blocks(blocks, (1000, 1400), (0, 0, 1000, 1400), lines)
+
+    assert len(filtered) == 1
+    assert filtered[0].label == "figure"
 
 
 def test_auto_partition_endpoint_can_save_template(tmp_path: Path, monkeypatch):

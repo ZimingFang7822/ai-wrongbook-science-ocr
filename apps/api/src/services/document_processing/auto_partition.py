@@ -230,6 +230,7 @@ class HybridPartitionDetector:
             self.layout_source.detect_blocks(path) if self.layout_source is not None else [],
             image.size,
             content_bbox,
+            lines,
         )
         student_region = self._detect_student_region(lines, image.size, content_bbox)
         anchors = self._select_anchors(lines, content_bbox, expected_question_nos)
@@ -341,6 +342,7 @@ class HybridPartitionDetector:
         blocks: list[LayoutBlock],
         image_size: tuple[int, int],
         content_bbox: tuple[int, int, int, int],
+        lines: list[OCRLine] | None = None,
     ) -> list[LayoutBlock]:
         width, height = image_size
         left, top, right, bottom = content_bbox
@@ -355,8 +357,101 @@ class HybridPartitionDetector:
             if overlap_w <= 0 or overlap_h <= 0:
                 continue
             filtered.append(block)
-        filtered.sort(key=lambda item: (item.y, item.x))
-        return filtered
+        return self._deduplicate_layout_blocks(filtered, lines or [])
+
+    def _deduplicate_layout_blocks(
+        self,
+        blocks: list[LayoutBlock],
+        lines: list[OCRLine],
+    ) -> list[LayoutBlock]:
+        """Drop mutually-exclusive layout predictions for the same region.
+
+        DocLayout-YOLO sometimes emits a low-confidence ``figure`` box exactly
+        on top of a text/formula box.  Rendering both makes the OCR text and
+        cropped image overlap, and sends the same region through OCR twice.
+        A caption *inside* a figure is valid, so only near-identical boxes are
+        collapsed here.
+        """
+        text_labels = TEXT_BLOCK_LABELS
+        text_priority = {
+            "isolate_formula": 4,
+            "formula_caption": 3,
+            "title": 2,
+            "plain text": 1,
+        }
+
+        def area(block: LayoutBlock) -> int:
+            return max(1, block.w * block.h)
+
+        def overlap_ratio(first: LayoutBlock, second: LayoutBlock) -> float:
+            left = max(first.x, second.x)
+            top = max(first.y, second.y)
+            right = min(first.x2, second.x2)
+            bottom = min(first.y2, second.y2)
+            if right <= left or bottom <= top:
+                return 0.0
+            return (right - left) * (bottom - top) / min(area(first), area(second))
+
+        def is_text_dense(block: LayoutBlock) -> bool:
+            covered_area = 0
+            line_count = 0
+            for line in lines:
+                left = max(block.x, line.x1)
+                top = max(block.y, line.y1)
+                right = min(block.x2, line.x2)
+                bottom = min(block.y2, line.y2)
+                if right <= left or bottom <= top:
+                    continue
+                intersection = (right - left) * (bottom - top)
+                line_area = max(1, line.width * line.height)
+                if intersection / line_area < 0.55:
+                    continue
+                covered_area += intersection
+                line_count += 1
+            return line_count >= 2 and covered_area / area(block) >= 0.12
+
+        # Consider the most confident and most specific text boxes first so
+        # the result is independent of the detector's output order.
+        ranked = sorted(
+            blocks,
+            key=lambda item: (
+                item.label in text_labels,
+                text_priority.get(item.label, 0),
+                item.score,
+                area(item),
+            ),
+            reverse=True,
+        )
+        kept: list[LayoutBlock] = []
+        for block in ranked:
+            conflicting = next(
+                (
+                    existing
+                    for existing in kept
+                    if overlap_ratio(block, existing) >= 0.88
+                    and (
+                        block.label == existing.label
+                        or (block.label in text_labels and existing.label in text_labels)
+                        or (block.label in text_labels) != (existing.label in text_labels)
+                    )
+                ),
+                None,
+            )
+            if conflicting is None:
+                kept.append(block)
+            elif (
+                block.label not in text_labels
+                and conflicting.label in text_labels
+                and lines
+                and not is_text_dense(block)
+            ):
+                # A few labels may sit on a real diagram, but sparse text
+                # must never make the structured path replace the image with
+                # OCR text.  Dense text remains a genuine false figure.
+                kept.remove(conflicting)
+                kept.append(block)
+        kept.sort(key=lambda item: (item.y, item.x))
+        return kept
 
     def _detect_student_region(
         self,
