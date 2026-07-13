@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
@@ -608,13 +609,101 @@ def test_hybrid_stem_uses_mixed_content_type_for_physics_units(tmp_path: Path):
     assert hybrid_stem["ocr_text"].endswith("5m/s^2")
 
 
+def test_yolo_image_block_is_preserved_and_its_text_is_not_emitted(tmp_path: Path):
+    image_path = _blank_page(tmp_path, "yolo_image_only.png")
+    lines = [
+        OCRLine("1. identify the diagram", 0.98, 80, 120, 360, 155),
+        OCRLine("text inside image", 0.97, 460, 250, 680, 290),
+    ]
+    partition = PartitionResult(
+        page_width=1000,
+        page_height=800,
+        content_bbox=(0, 0, 1000, 800),
+        student_id_region={"x": 0, "y": 0, "w": 1, "h": 1},
+        question_regions=[{"question_no": 1, "x": 60, "y": 100, "w": 760, "h": 420}],
+        question_partitions=[
+            QuestionPartition(
+                question_no=1,
+                question_region={"question_no": 1, "x": 60, "y": 100, "w": 760, "h": 420},
+                prompt_region={"x": 60, "y": 100, "w": 760, "h": 420},
+                answer_region={"x": 60, "y": 500, "w": 760, "h": 80},
+                diagram_regions=[],
+                debug={},
+            )
+        ],
+        debug={
+            "anchor_count": 1,
+            "column_bands": [[0, 1000]],
+            "missing_question_nos": [],
+            "layout_blocks": [
+                {"label": "plain text", "score": 0.95, "bbox": [70, 110, 370, 165]},
+                {"label": "figure", "score": 0.92, "bbox": [430, 200, 720, 420]},
+            ],
+        },
+    )
+
+    class FakeDetector:
+        def partition(self, image_path, expected_question_nos=None):
+            return partition
+
+    processor = UnifiedScienceOCRProcessor(
+        partition_detector=FakeDetector(),
+        line_source=FakeLineSource(lines),
+        ocr_adapter=FakeOCRAdapter(),
+        project_root=tmp_path,
+    )
+    result = processor.run(image_path, expected_question_nos=[1], subject_hint="physics")
+
+    figures = [item for item in result["elements"] if item["type"] == "figure"]
+    assert len(figures) == 1
+    assert figures[0]["parent_question_id"] == "Q1"
+    assert figures[0]["image_patch"] and Path(figures[0]["image_patch"]).exists()
+    assert not any(item["ocr_text"] == "text inside image" for item in result["elements"])
+
+
+def test_direct_vl_supplements_yolo_images_and_skips_image_text(tmp_path: Path, monkeypatch):
+    image_path = _blank_page(tmp_path, "direct_vl_image.png")
+    partition = _demo_partition()
+    processor = UnifiedScienceOCRProcessor(
+        partition_detector=object(),
+        line_source=FakeLineSource([]),
+        ocr_adapter=FakeOCRAdapter(),
+        project_root=tmp_path,
+    )
+
+    class FakePageVL:
+        def predict_page_layout(self, path):
+            return {
+                "res": {
+                    "parsing_res_list": [
+                        {"block_id": 1, "block_order": 1, "block_label": "text", "block_content": "outside figure", "block_bbox": [100, 220, 380, 260]},
+                        {"block_id": 2, "block_order": 2, "block_label": "text", "block_content": "inside figure", "block_bbox": [540, 320, 660, 360]},
+                    ]
+                }
+            }
+
+    monkeypatch.setattr(processor, "_resolve_direct_vl_adapter", lambda: FakePageVL())
+    payload = processor._run_direct_vl_page(
+        path=image_path,
+        result=partition,
+        layout_blocks=partition.debug["layout_blocks"],
+        subject_hint="math",
+        artifacts_root=tmp_path / "direct_artifacts",
+        routing=SimpleNamespace(metrics={}, reason="test"),
+    )
+
+    assert any(item["ocr_text"] == "outside figure" for item in payload["elements"])
+    assert not any(item["ocr_text"] == "inside figure" for item in payload["elements"])
+    assert any(item["type"] == "figure" and item["image_patch"] for item in payload["elements"])
+
+
 def test_structured_ocr_endpoint_returns_standard_json(tmp_path: Path, monkeypatch):
     image_path = _blank_page(tmp_path, "scan.png")
     lines = _demo_lines()
     partition = _demo_partition()
 
     class RouteLineSource:
-        def __init__(self, cache_dir=None, language="ch") -> None:
+        def __init__(self, cache_dir=None, language="ch", **kwargs) -> None:
             self.cache_dir = cache_dir
 
         def extract_lines(self, image_path: str | Path) -> list[OCRLine]:

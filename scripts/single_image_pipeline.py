@@ -9,9 +9,7 @@
 import torch  # noqa: F401
 import torchvision  # noqa: F401
 
-import base64
 import json
-import re
 import sys
 import time
 from pathlib import Path
